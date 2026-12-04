@@ -390,20 +390,21 @@ def _official_cli_enabled() -> bool:
     return _official_cli_path() is not None
 
 
-def _official_search_ids(query: str, media_type: str, needed: int, known_ids: set[str], budget_seconds: float) -> list[str]:
-    """Discover aweme_ids for a keyword through the official open CLI.
+def _official_search_rows(query: str, media_type: str, needed: int, known_ids: set[str], budget_seconds: float) -> list[dict[str, Any]]:
+    """Discover posts for a keyword through the official open CLI.
 
     The official search endpoint does not trigger verify_check, so paging it
     recovers keyword runs that the native signed search cannot complete.
-    Returns candidate aweme_ids in discovery order, skipping known ones.
+    Returns the raw search rows (each keeps its cover/media metadata) in
+    discovery order, skipping known posts.
     """
     cli = _official_cli_path()
     if not cli:
         return []
     commands = {"images": ("image-text", "all"), "videos": ("video",), "all": ("all",)}.get(media_type, ("all",))
     deadline = time.monotonic() + max(5.0, budget_seconds)
-    sleep_between = max(0.2, float(os.getenv("DOUYIN_SEARCH_SLEEP_SECONDS", "0.5")))
-    found: list[str] = []
+    sleep_between = max(0.1, min(0.3, float(os.getenv("DOUYIN_SEARCH_SLEEP_SECONDS", "0.5"))))
+    found: list[dict[str, Any]] = []
     seen = set(known_ids)
     try:
         for command in commands:
@@ -428,6 +429,7 @@ def _official_search_ids(query: str, media_type: str, needed: int, known_ids: se
                     rows = decode_payload(rows)
                 if not isinstance(rows, list):
                     break
+                added = 0
                 for row in rows:
                     if not isinstance(row, dict):
                         continue
@@ -436,10 +438,11 @@ def _official_search_ids(query: str, media_type: str, needed: int, known_ids: se
                     if not aweme_id or aweme_id in seen:
                         continue
                     seen.add(aweme_id)
-                    found.append(aweme_id)
+                    found.append({"row": row, "aweme": aweme if isinstance(aweme, dict) else {}, "id": aweme_id})
+                    added += 1
                     if len(found) >= needed:
                         break
-                if not page_data.get("has_more"):
+                if not page_data.get("has_more") or not added:
                     break
                 cursor = page_data.get("cursor") or 0
                 search_id = str(page_data.get("search_id") or "")
@@ -459,6 +462,23 @@ def decode_payload(value):
         except ValueError:
             return value
     return value
+
+
+def _urls_of(value):
+    """Every URL in a media node (dict with url_list, or a list of such nodes)."""
+    value = decode_payload(value)
+    if isinstance(value, dict):
+        return value.get("url_list") or []
+    if isinstance(value, list):
+        out = []
+        for entry in value:
+            entry = decode_payload(entry)
+            if isinstance(entry, dict):
+                out.extend(entry.get("url_list") or [])
+            elif isinstance(entry, str):
+                out.append(entry)
+        return out
+    return []
 
 
 def _resolve_item_gallery(client: Any, item_id: str, media_type: str) -> list[dict[str, Any]] | None:
@@ -559,48 +579,93 @@ def _official_item_gallery(cli: str, aweme_id: str, media_type: str) -> list[dic
     return None, "video-post"
 
 
+def _cover_gallery_from_search_row(aweme: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Build a one-image gallery from a search row's cover, without any
+    per-post request: the search response already carries the cover URLs."""
+    video = decode_payload(aweme.get("video")) or {}
+    urls = urls_of(decode_payload(video.get("cover")))
+    if not urls:
+        return None
+    aweme_id = str(aweme.get("aweme_id") or "")
+    desc = str(aweme.get("desc") or aweme_id)
+    statistics = decode_payload(aweme.get("statistics")) or {}
+    return [{
+        "id": f"{aweme_id}:1", "post_id": aweme_id, "media_index": 1,
+        "image_url": urls[0], "media_type": "image",
+        "title": desc, "description": desc, "author": "", "creator_name": "",
+        "permalink": f"https://www.douyin.com/video/{aweme_id}",
+        "published_at": str(aweme.get("create_time") or "") or None,
+        "engagement_score": float(statistics.get("digg_count") or 0), "source": "douyin-open-cli",
+    }]
+
+
 def _official_search_galleries(client: Any, cli: str, query: str, media_type: str, limit: int, known_ids: set[str], budget_seconds: float, sleep_seconds: float) -> list[list[dict[str, Any]]]:
     """Discover posts through the official CLI, then resolve each gallery.
 
     Discovery and image-text resolution are both official and risk-control-
-    free. Video posts still need dy-cli's signed detail API for their play
-    address, so they fall back to it per post.
+    free. Image-text galleries resolve concurrently (four detail calls in
+    flight); video covers come straight from the search rows, so a video post
+    costs no per-post request at all in images mode. Video posts still need
+    dy-cli's signed detail API for their play address in videos/all mode.
     """
     known = set(known_ids)
     total_now = 0
     deadline = time.monotonic() + max(5.0, budget_seconds)
-    ids = _official_search_ids(query, media_type, max(limit, 20), known, budget_seconds)
+    scan_budget = max(5.0, budget_seconds * 0.45)
+    discovered = _official_search_rows(query, media_type, max(limit, 20) * 2, known, scan_budget)
     galleries: list[list[dict[str, Any]]] = []
-    resolved = 0
-    consecutive_failures = 0
-    for aweme_id in ids:
-        if resolved >= limit or time.monotonic() >= deadline:
+    detail_targets: list[dict[str, Any]] = []
+    dycli_targets: list[str] = []
+
+    for entry in discovered:
+        if total_now >= limit or time.monotonic() >= deadline:
             break
-        gallery, outcome = _official_item_gallery(cli, aweme_id, media_type)
-        if outcome == "video-post":
-            # Expected content when a keyword matches mostly videos: scanning
-            # past these is progress, not failure.
+        aweme = entry["aweme"]
+        images = decode_payload(aweme.get("images")) or []
+        if media_type == "videos" or (media_type == "all" and not images):
+            # Only dy-cli can produce the play address for video posts.
+            dycli_targets.append(entry["id"])
             continue
-        if gallery is None and media_type in {"videos", "all"}:
-            # Video posts carry no official gallery; only their play address
-            # needs dy-cli, and only when the run actually wants videos.
-            try:
-                gallery = _resolve_item_gallery(client, aweme_id, media_type)
-            except Exception:  # noqa: BLE001
-                gallery = None
-        if gallery is None:
-            consecutive_failures += 1
-            if consecutive_failures >= 5:
-                break
+        if not images:
+            # Video post in images mode: the search row's cover is the same
+            # image the old flow downloaded after a per-post detail call.
+            cover = _cover_gallery_from_search_row(aweme)
+            if cover:
+                galleries.append(cover)
+                total_now += 1
             continue
-        consecutive_failures = 0
-        resolved += 1
+        # Image-text post: its full gallery only exists in the official
+        # detail response — queued for concurrent resolution below.
+        detail_targets.append(entry)
+
+    if detail_targets:
+        from concurrent.futures import ThreadPoolExecutor
+        workers = min(4, len(detail_targets))
+        failures = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for entry, outcome in zip(detail_targets, pool.map(
+                    lambda target: _official_item_gallery(cli, target["id"], media_type), detail_targets)):
+                rows, _outcome = outcome
+                if rows:
+                    galleries.append(rows)
+                    total_now += len(rows)
+                else:
+                    failures += 1
+                    if failures >= 6:
+                        break
+        if total_now >= limit:
+            return galleries
+
+    for aweme_id in dycli_targets:
+        if total_now >= limit or time.monotonic() >= deadline:
+            break
+        try:
+            gallery = _resolve_item_gallery(client, aweme_id, media_type)
+        except Exception:  # noqa: BLE001 - one unavailable post must not stop the run
+            gallery = None
         if gallery:
-            known.update(str(item.get("post_id") or "") for item in gallery if isinstance(item, dict))
             galleries.append(gallery)
             total_now += len(gallery)
-            if total_now >= limit:
-                break
         time.sleep(max(0.2, sleep_seconds))
     return galleries
 
@@ -682,8 +747,9 @@ def _search_with_recovery(client: Any, query: str, media_type: str, limit: int, 
         # Preserve the risk-control context instead of a misleading "no
         # candidates" message.
         raise RuntimeError(
-            "dy-cli 关键词搜索被风控拦截，浏览器恢复也未取得结果；"
-            "请在页面“平台登录”中重新扫码登录，或稍后重试。"
+            "dy-cli 关键词搜索未取得结果（平台风控拦截），浏览器恢复也未取得结果；"
+            "官方搜索能力可能已被服务端调整。请稍后重试，"
+            "或在页面“平台登录”中重新扫码登录后重试。"
         ) from api_error
     return galleries
 
