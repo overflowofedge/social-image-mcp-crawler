@@ -470,9 +470,9 @@ _OFFICIAL_PAYLOAD = {
 }
 
 
-def test_official_search_ids_parses_order_and_skips_known(monkeypatch):
+def test_official_search_rows_parses_order_and_skips_known(monkeypatch):
     import subprocess as subprocess_module
-    _official_search_ids = _MODULE._official_search_ids
+    _official_search_rows = _MODULE._official_search_rows
 
     calls = []
 
@@ -485,14 +485,14 @@ def test_official_search_ids_parses_order_and_skips_known(monkeypatch):
 
     monkeypatch.setattr(_MODULE.subprocess, "run", fake_run)
     monkeypatch.setattr(_MODULE, "_official_cli_path", lambda: "douyin-open-cli.exe")
-    ids = _official_search_ids("关键词", "images", 10, known_ids={"999"}, budget_seconds=30)
-    assert ids == ["111", "222", "333"]
+    rows = _official_search_rows("关键词", "images", 10, known_ids={"999"}, budget_seconds=30)
+    assert [row["id"] for row in rows] == ["111", "222", "333"]
     assert calls[0][0:6] == ["douyin-open-cli.exe", "search", "image-text", "--keyword", "关键词", "--count"]
     assert "--output" in calls[0]
 
 
-def test_official_search_ids_paging_uses_cursor_and_search_id(monkeypatch):
-    _official_search_ids = _MODULE._official_search_ids
+def test_official_search_rows_paging_uses_cursor_and_search_id(monkeypatch):
+    _official_search_rows = _MODULE._official_search_rows
     pages = [
         {"ok": True, "data": {"data": {"cursor": 25, "has_more": True, "search_id": "S1", "result": [
             {"type": 1, "aweme_info": {"aweme_id": "a1"}}]}}},
@@ -506,8 +506,8 @@ def test_official_search_ids_paging_uses_cursor_and_search_id(monkeypatch):
 
     monkeypatch.setattr(_MODULE.subprocess, "run", fake_run)
     monkeypatch.setattr(_MODULE, "_official_cli_path", lambda: "douyin-open-cli.exe")
-    ids = _official_search_ids("关键词", "videos", 10, known_ids=set(), budget_seconds=30)
-    assert ids == ["a1", "a2"]
+    rows = _official_search_rows("关键词", "videos", 10, known_ids=set(), budget_seconds=30)
+    assert [row["id"] for row in rows] == ["a1", "a2"]
 
 
 def test_official_search_disabled_by_env(monkeypatch):
@@ -520,7 +520,7 @@ def test_official_search_disabled_by_env(monkeypatch):
     monkeypatch.setattr(_MODULE.subprocess, "run", explode)
     monkeypatch.setattr(_MODULE, "_official_cli_path", lambda: "douyin-open-cli.exe")
     assert _MODULE._official_cli_enabled() is False
-    assert _MODULE._official_search_ids("关键词", "images", 5, set(), 30) == []
+    assert _MODULE._official_search_rows("关键词", "images", 5, set(), 30) == []
 
 
 def test_recovery_tries_official_discovery_before_browser(monkeypatch):
@@ -561,7 +561,7 @@ def test_recovery_skips_official_when_native_run_is_complete(monkeypatch):
         raise AssertionError("complete native run needs no recovery")
 
     monkeypatch.setattr(_MODULE, "_search_galleries", native)
-    monkeypatch.setattr(_MODULE, "_official_search_ids", explode)
+    monkeypatch.setattr(_MODULE, "_official_search_rows", explode)
     monkeypatch.setattr(_MODULE, "_official_search_galleries", explode)
     galleries = _search_with_recovery(object(), "关键词", "images", 30,
                                       max_posts=50, account=None, seconds_left=120)
