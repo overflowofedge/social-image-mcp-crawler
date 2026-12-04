@@ -11,6 +11,8 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -368,6 +370,241 @@ async def _search_via_browser(query: str, media_type: str, limit: int, post_budg
             await browser.close()
 
 
+def _official_cli_path() -> str | None:
+    """Locate the official Douyin open CLI executable, if installed."""
+    candidates = [
+        os.getenv("DOUYIN_OPEN_CLI_BIN"),
+        shutil.which("douyin-open-cli"),
+        os.path.join(os.getenv("LOCALAPPDATA", ""), "douyin-open-cli", "bin", "douyin-open-cli.exe"),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _official_cli_enabled() -> bool:
+    """Official discovery is used when the CLI exists and is not switched off."""
+    if os.getenv("DOUYIN_OFFICIAL_SEARCH", "").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return _official_cli_path() is not None
+
+
+def _official_search_ids(query: str, media_type: str, needed: int, known_ids: set[str], budget_seconds: float) -> list[str]:
+    """Discover aweme_ids for a keyword through the official open CLI.
+
+    The official search endpoint does not trigger verify_check, so paging it
+    recovers keyword runs that the native signed search cannot complete.
+    Returns candidate aweme_ids in discovery order, skipping known ones.
+    """
+    cli = _official_cli_path()
+    if not cli:
+        return []
+    commands = {"images": ("image-text", "all"), "videos": ("video",), "all": ("all",)}.get(media_type, ("all",))
+    deadline = time.monotonic() + max(5.0, budget_seconds)
+    sleep_between = max(0.2, float(os.getenv("DOUYIN_SEARCH_SLEEP_SECONDS", "0.5")))
+    found: list[str] = []
+    seen = set(known_ids)
+    try:
+        for command in commands:
+            cursor = 0
+            search_id = ""
+            for _page in range(6):
+                if time.monotonic() >= deadline or len(found) >= needed:
+                    break
+                arguments = [cli, "search", command, "--keyword", query, "--count", "20", "--output", "json"]
+                if search_id:
+                    arguments += ["--cursor", str(cursor), "--search-id", search_id]
+                completed = subprocess.run(arguments, capture_output=True, text=True, encoding="utf-8", timeout=60)
+                payload = json.loads(completed.stdout or "{}")
+                if not payload.get("ok"):
+                    break
+                inner = decode_payload(payload.get("data") or {})
+                page_data = decode_payload(inner.get("data") or {})
+                # all/video searches list items under "result"; image-text
+                # nests them under "data" instead.
+                rows = page_data.get("result") or page_data.get("data") or []
+                if isinstance(rows, str):
+                    rows = decode_payload(rows)
+                if not isinstance(rows, list):
+                    break
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    aweme = decode_payload(row.get("aweme_info")) if "aweme_info" in row else row
+                    aweme_id = str((aweme or {}).get("aweme_id") or row.get("item_id") or "")
+                    if not aweme_id or aweme_id in seen:
+                        continue
+                    seen.add(aweme_id)
+                    found.append(aweme_id)
+                    if len(found) >= needed:
+                        break
+                if not page_data.get("has_more"):
+                    break
+                cursor = page_data.get("cursor") or 0
+                search_id = str(page_data.get("search_id") or "")
+                time.sleep(sleep_between)
+            if len(found) >= needed:
+                break
+    except Exception as exc:  # noqa: BLE001 - discovery is an enhancement; failures fall through
+        print(f"douyin-open-cli discovery failed: {exc}", file=sys.stderr)
+        return found
+    return found
+
+
+def decode_payload(value):
+    if isinstance(value, str) and value[:1] in "{[":
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _resolve_item_gallery(client: Any, item_id: str, media_type: str) -> list[dict[str, Any]] | None:
+    """Resolve one aweme_id into its normalized gallery via the signed detail API."""
+    try:
+        record = client.get_video_detail(item_id)
+    except DouyinAPIError as detail_error:
+        # Some regions can search but cannot access the detail API.
+        # Retry through search only with an exact aweme_id match; never
+        # return a merely similar result for an ID request.
+        try:
+            payload = client.search(item_id, search_type="atlas" if media_type == "images" else "general", count=20)
+            record = _exact_record(_records(payload), item_id)
+        except DouyinAPIError:
+            record = None
+        if not record:
+            raise RuntimeError(
+                f"抖音作品 {item_id} 详情不可用：{detail_error}；精确搜索也未命中。"
+                "请检查作品是否公开，并为 dy-cli 配置可访问抖音的网络代理"
+            ) from detail_error
+    if not isinstance(record, dict):
+        return None
+    result = normalize_native_record("douyin", record, "dy-cli", media_type=media_type, include_video_covers=media_type == "images")
+    _save_cached_items(result, media_type=media_type)
+    return result
+
+
+def _official_item_gallery(cli: str, aweme_id: str, media_type: str) -> list[dict[str, Any]] | None:
+    """Resolve one post's gallery straight from the official CLI detail.
+
+    Image-text posts expose their full gallery (Images[].UrlList, original
+    signed CDN addresses) here, so they never need dy-cli's signed detail
+    call — the one the verify_check challenge blocks. Video posts expose no
+    play address officially.
+
+    Returns (rows, outcome): outcome is "ok", "video-post" (a video work,
+    expected content — keep scanning for image posts) or "failed" (the
+    request itself broke; counts toward the failure guard).
+    """
+    try:
+        completed = subprocess.run(
+            [cli, "video", "get", "--video-id", aweme_id, "--output", "json"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60,
+        )
+        payload = json.loads(completed.stdout or "{}")
+    except Exception as exc:  # noqa: BLE001 - network/process trouble says nothing about the post
+        print(f"official detail for {aweme_id} failed: {exc}", file=sys.stderr)
+        return None, "failed"
+    if not payload.get("ok"):
+        error = (payload.get("error") or {})
+        print(f"official detail for {aweme_id} refused: {str(error.get('message') or '')[:80]}", file=sys.stderr)
+        return None, "failed"
+    data = decode_payload(payload.get("data") or {})
+    inner = decode_payload(data.get("data") or {})
+    video_info = decode_payload((inner.get("VideoInfo") or {}).get(aweme_id))
+    item_info = (video_info or {}).get("ItemInfo") if isinstance(video_info, dict) else None
+    if not isinstance(item_info, dict):
+        return None, "failed"
+    base = decode_payload(item_info.get("BaseInfo")) or {}
+    desc = str(base.get("Desc") or base.get("Caption") or aweme_id)
+    share = str((decode_payload(item_info.get("ShareInfo")) or {}).get("Url") or f"https://www.douyin.com/note/{aweme_id}")
+    created = str(base.get("CreateTime") or "")
+    statistics = decode_payload(item_info.get("StatisticsInfo")) or {}
+    engagement = float(statistics.get("DiggCountI64") or 0) + float(statistics.get("CollectCount") or 0)
+
+    rows: list[dict[str, Any]] = []
+    if media_type != "videos":
+        images = decode_payload(item_info.get("Images")) or []
+        for index, image in enumerate(images, start=1):
+            image = decode_payload(image)
+            urls = (image.get("UrlList") if isinstance(image, dict) else None) or []
+            if not urls:
+                continue
+            rows.append({
+                "id": f"{aweme_id}:{index}", "post_id": aweme_id, "media_index": index,
+                "image_url": urls[0], "media_type": "image",
+                "title": desc, "description": desc, "author": "", "creator_name": "",
+                "permalink": share, "published_at": created or None,
+                "engagement_score": engagement, "source": "douyin-open-cli",
+                "width": image.get("Width"), "height": image.get("Height"),
+            })
+    if rows:
+        return rows, "ok"
+    # A video post: no gallery images, but in images mode the cover is a real
+    # downloadable photo — exactly what the native search used to include.
+    if media_type == "images":
+        cover = decode_payload((decode_payload(item_info.get("VideoInfo")) or {}).get("Cover"))
+        urls = (cover.get("UrlList") if isinstance(cover, dict) else None) or []
+        if urls:
+            return [{
+                "id": f"{aweme_id}:1", "post_id": aweme_id, "media_index": 1,
+                "image_url": urls[0], "media_type": "image",
+                "title": desc, "description": desc, "author": "", "creator_name": "",
+                "permalink": share, "published_at": created or None,
+                "engagement_score": engagement, "source": "douyin-open-cli",
+                "width": cover.get("Width"), "height": cover.get("Height"),
+            }], "ok"
+    return None, "video-post"
+
+
+def _official_search_galleries(client: Any, cli: str, query: str, media_type: str, limit: int, known_ids: set[str], budget_seconds: float, sleep_seconds: float) -> list[list[dict[str, Any]]]:
+    """Discover posts through the official CLI, then resolve each gallery.
+
+    Discovery and image-text resolution are both official and risk-control-
+    free. Video posts still need dy-cli's signed detail API for their play
+    address, so they fall back to it per post.
+    """
+    known = set(known_ids)
+    total_now = 0
+    deadline = time.monotonic() + max(5.0, budget_seconds)
+    ids = _official_search_ids(query, media_type, max(limit, 20), known, budget_seconds)
+    galleries: list[list[dict[str, Any]]] = []
+    resolved = 0
+    consecutive_failures = 0
+    for aweme_id in ids:
+        if resolved >= limit or time.monotonic() >= deadline:
+            break
+        gallery, outcome = _official_item_gallery(cli, aweme_id, media_type)
+        if outcome == "video-post":
+            # Expected content when a keyword matches mostly videos: scanning
+            # past these is progress, not failure.
+            continue
+        if gallery is None and media_type in {"videos", "all"}:
+            # Video posts carry no official gallery; only their play address
+            # needs dy-cli, and only when the run actually wants videos.
+            try:
+                gallery = _resolve_item_gallery(client, aweme_id, media_type)
+            except Exception:  # noqa: BLE001
+                gallery = None
+        if gallery is None:
+            consecutive_failures += 1
+            if consecutive_failures >= 5:
+                break
+            continue
+        consecutive_failures = 0
+        resolved += 1
+        if gallery:
+            known.update(str(item.get("post_id") or "") for item in gallery if isinstance(item, dict))
+            galleries.append(gallery)
+            total_now += len(gallery)
+            if total_now >= limit:
+                break
+        time.sleep(max(0.2, sleep_seconds))
+    return galleries
+
+
 def _search_with_recovery(client: Any, query: str, media_type: str, limit: int, *, max_posts: int, account: str | None, seconds_left: float) -> list[list[dict[str, Any]]]:
     """Native search first; browser recovery when challenged or short.
 
@@ -389,8 +626,28 @@ def _search_with_recovery(client: Any, query: str, media_type: str, limit: int, 
         and payload["search_nil_info"].get("search_nil_type") == "verify_check"
         for payload in attempts
     )
-    if api_error is None and not challenged:
+    short = total_images < limit
+    if api_error is None and not challenged and not short:
         return galleries
+    # Official open-CLI discovery: no verify_check on its endpoints, so it
+    # fills challenged and short native runs before the heavier browser route.
+    if _official_cli_enabled() and short:
+        official_budget = max(6.0, seconds_left - 6)
+        try:
+            known_ids = {str(item.get("post_id") or "") for gallery in galleries for item in gallery if isinstance(item, dict)}
+            sleep_seconds = max(0.2, float(os.getenv("DOUYIN_SEARCH_SLEEP_SECONDS", "0.5")))
+            galleries.extend(_official_search_galleries(
+                client, _official_cli_path() or "", query, media_type, limit, known_ids,
+                official_budget, sleep_seconds,
+            ))
+            total_images = sum(len(gallery) for gallery in galleries)
+            challenges = [a for a in attempts if isinstance(a.get("search_nil_info"), dict)]
+            challenged = any(
+                a["search_nil_info"].get("search_nil_type") == "verify_check"
+                for a in challenges
+            )
+        except Exception as official_error:  # noqa: BLE001 - browser recovery remains
+            print(f"douyin-open-cli discovery failed: {official_error}", file=sys.stderr)
     if total_images >= limit:
         return galleries
     if not _browser_fallback_enabled():
@@ -875,27 +1132,7 @@ def _sync_fetch(args: argparse.Namespace) -> list[dict[str, Any]] | dict[str, An
 
         if args.item_id or args.url:
             item_id = args.item_id or client.resolve_share_url(args.url)
-            try:
-                record = client.get_video_detail(item_id)
-            except DouyinAPIError as detail_error:
-                # Some regions can search but cannot access the detail API.
-                # Retry through search only with an exact aweme_id match; never
-                # return a merely similar result for an ID request.
-                try:
-                    payload = client.search(item_id, search_type="atlas" if media_type == "images" else "general", count=20)
-                    record = _exact_record(_records(payload), item_id)
-                except DouyinAPIError:
-                    record = None
-                if not record:
-                    raise RuntimeError(
-                        f"抖音作品 {item_id} 详情不可用：{detail_error}；精确搜索也未命中。"
-                        "请检查作品是否公开，并为 dy-cli 配置可访问抖音的网络代理"
-                    ) from detail_error
-            if not isinstance(record, dict):
-                return []
-            result = normalize_native_record("douyin", record, "dy-cli", media_type=media_type, include_video_covers=media_type == "images")
-            _save_cached_items(result, media_type=media_type)
-            return result
+            return _resolve_item_gallery(client, item_id, media_type) or []
 
         if not args.query.strip():
             raise RuntimeError("关键词不能为空；请传入 --query 或 --item-id/--url")

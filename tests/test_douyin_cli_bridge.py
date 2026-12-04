@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 
 
@@ -368,16 +369,20 @@ def test_large_creator_request_can_continue_beyond_ten_pages():
     assert collector.pages_fetched == 11
 
 
-def test_search_recovery_skips_browser_when_native_run_is_clean(monkeypatch):
+def test_short_clean_native_run_still_keeps_results_without_recovery(monkeypatch):
+    """With recovery disabled (official off, browser off), a clean but short
+    native run is kept as-is: no crash, no phantom retry."""
     _search_with_recovery = _MODULE._search_with_recovery
 
     def native(client, query, media_type, limit, max_posts=None, attempts_out=None):
         return {"data": []}, [[{"post_id": "post-1"}]]
 
     def must_not_run(*args, **kwargs):
-        raise AssertionError("browser recovery must not run for a clean native search")
+        raise AssertionError("disabled recovery paths must not run")
 
     monkeypatch.setattr(_MODULE, "_search_galleries", native)
+    monkeypatch.setattr(_MODULE, "_official_cli_enabled", lambda: False)
+    monkeypatch.setattr(_MODULE, "_browser_fallback_enabled", lambda: False)
     monkeypatch.setattr(_MODULE, "_search_via_browser", must_not_run)
     galleries = _search_with_recovery(object(), "关键词", "images", 30,
                                       max_posts=100, account=None, seconds_left=30)
@@ -398,6 +403,7 @@ def test_search_recovery_merges_browser_results_after_challenge(monkeypatch):
         return [[{"post_id": "post-2"}], [{"post_id": "post-3"}]]
 
     monkeypatch.setattr(_MODULE, "_search_galleries", native)
+    monkeypatch.setattr(_MODULE, "_official_cli_enabled", lambda: False)
     monkeypatch.setattr(_MODULE, "_search_via_browser", browser)
     monkeypatch.setattr(_MODULE, "_browser_fallback_enabled", lambda: True)
     galleries = _search_with_recovery(object(), "关键词", "images", 30,
@@ -418,6 +424,7 @@ def test_search_recovery_raises_when_browser_recovery_also_fails(monkeypatch):
         raise RuntimeError("browser blocked too")
 
     monkeypatch.setattr(_MODULE, "_search_galleries", native)
+    monkeypatch.setattr(_MODULE, "_official_cli_enabled", lambda: False)
     monkeypatch.setattr(_MODULE, "_search_via_browser", browser)
     monkeypatch.setattr(_MODULE, "_browser_fallback_enabled", lambda: True)
     with pytest.raises(RuntimeError, match="浏览器恢复失败"):
@@ -437,8 +444,152 @@ def test_search_recovery_keeps_native_results_when_recovery_fails_late(monkeypat
         raise RuntimeError("browser blocked too")
 
     monkeypatch.setattr(_MODULE, "_search_galleries", native)
+    monkeypatch.setattr(_MODULE, "_official_cli_enabled", lambda: False)
     monkeypatch.setattr(_MODULE, "_search_via_browser", browser)
     monkeypatch.setattr(_MODULE, "_browser_fallback_enabled", lambda: True)
     galleries = _search_with_recovery(object(), "关键词", "images", 30,
                                       max_posts=100, account=None, seconds_left=30)
     assert galleries == [[{"post_id": "post-1"}]]
+
+
+_OFFICIAL_PAYLOAD = {
+    "ok": True,
+    "data": {
+        "err_no": 0, "log_id": "L1",
+        "data": {
+            "cursor": 25, "has_more": True, "search_id": "S9",
+            "result": [
+                {"type": 1, "aweme_info": {"aweme_id": "111", "desc": "first"}},
+                {"type": 1, "aweme_info": {"aweme_id": "222", "desc": "second"}},
+                {"type": 2, "item_id": "333"},
+                {"type": 1, "aweme_info": {"aweme_id": "222", "desc": "duplicate"}},
+                "not-a-dict",
+            ],
+        },
+    },
+}
+
+
+def test_official_search_ids_parses_order_and_skips_known(monkeypatch):
+    import subprocess as subprocess_module
+    _official_search_ids = _MODULE._official_search_ids
+
+    calls = []
+
+    def fake_run(arguments, **kwargs):
+        calls.append(list(arguments))
+        class Completed:
+            stdout = json.dumps(_OFFICIAL_PAYLOAD)
+            returncode = 0
+        return Completed()
+
+    monkeypatch.setattr(_MODULE.subprocess, "run", fake_run)
+    monkeypatch.setattr(_MODULE, "_official_cli_path", lambda: "douyin-open-cli.exe")
+    ids = _official_search_ids("关键词", "images", 10, known_ids={"999"}, budget_seconds=30)
+    assert ids == ["111", "222", "333"]
+    assert calls[0][0:6] == ["douyin-open-cli.exe", "search", "image-text", "--keyword", "关键词", "--count"]
+    assert "--output" in calls[0]
+
+
+def test_official_search_ids_paging_uses_cursor_and_search_id(monkeypatch):
+    _official_search_ids = _MODULE._official_search_ids
+    pages = [
+        {"ok": True, "data": {"data": {"cursor": 25, "has_more": True, "search_id": "S1", "result": [
+            {"type": 1, "aweme_info": {"aweme_id": "a1"}}]}}},
+        {"ok": True, "data": {"data": {"cursor": 50, "has_more": False, "search_id": "S1", "result": [
+            {"type": 1, "aweme_info": {"aweme_id": "a2"}}]}}},
+    ]
+
+    def fake_run(arguments, **kwargs):
+        page = pages.pop(0)
+        return type("C", (), {"stdout": json.dumps(page), "returncode": 0})()
+
+    monkeypatch.setattr(_MODULE.subprocess, "run", fake_run)
+    monkeypatch.setattr(_MODULE, "_official_cli_path", lambda: "douyin-open-cli.exe")
+    ids = _official_search_ids("关键词", "videos", 10, known_ids=set(), budget_seconds=30)
+    assert ids == ["a1", "a2"]
+
+
+def test_official_search_disabled_by_env(monkeypatch):
+    monkeypatch.setenv("DOUYIN_OFFICIAL_SEARCH", "off")
+    monkeypatch.setattr(_MODULE, "_official_cli_path", lambda: "douyin-open-cli.exe")
+
+    def explode(*args, **kwargs):
+        raise AssertionError("official discovery must not run when disabled")
+
+    monkeypatch.setattr(_MODULE.subprocess, "run", explode)
+    monkeypatch.setattr(_MODULE, "_official_cli_path", lambda: "douyin-open-cli.exe")
+    assert _MODULE._official_cli_enabled() is False
+    assert _MODULE._official_search_ids("关键词", "images", 5, set(), 30) == []
+
+
+def test_recovery_tries_official_discovery_before_browser(monkeypatch):
+    _search_with_recovery = _MODULE._search_with_recovery
+    order = []
+
+    def native(client, query, media_type, limit, max_posts=None, attempts_out=None):
+        attempts_out.append({"search_nil_info": {"search_nil_type": "verify_check"}})
+        return {"data": []}, [[{"post_id": "p1", "image_url": "https://img.test/1.jpg"}]]
+
+    async def browser(*args, **kwargs):
+        order.append("browser")
+        return []
+
+    def official(client, cli, query, media_type, limit, known_ids, budget, sleep_seconds):
+        order.append("official")
+        return [[{"post_id": "p2", "image_url": "https://img.test/2.jpg"}]]
+
+    monkeypatch.setattr(_MODULE, "_search_galleries", native)
+    monkeypatch.setattr(_MODULE, "_official_search_galleries", official)
+    monkeypatch.setattr(_MODULE, "_search_via_browser", browser)
+    monkeypatch.setattr(_MODULE, "_official_cli_enabled", lambda: True)
+    monkeypatch.setattr(_MODULE, "_browser_fallback_enabled", lambda: True)
+
+    galleries = _search_with_recovery(object(), "关键词", "images", 30,
+                                      max_posts=50, account=None, seconds_left=120)
+    assert order == ["official", "browser"]
+    assert [item["post_id"] for gallery in galleries for item in gallery] == ["p1", "p2"]
+
+
+def test_recovery_skips_official_when_native_run_is_complete(monkeypatch):
+    _search_with_recovery = _MODULE._search_with_recovery
+
+    def native(client, query, media_type, limit, max_posts=None, attempts_out=None):
+        return {"data": []}, [[{"post_id": f"p{n}"}] for n in range(30)]
+
+    def explode(*args, **kwargs):
+        raise AssertionError("complete native run needs no recovery")
+
+    monkeypatch.setattr(_MODULE, "_search_galleries", native)
+    monkeypatch.setattr(_MODULE, "_official_search_ids", explode)
+    monkeypatch.setattr(_MODULE, "_official_search_galleries", explode)
+    galleries = _search_with_recovery(object(), "关键词", "images", 30,
+                                      max_posts=50, account=None, seconds_left=120)
+    assert len(galleries) == 30
+
+
+def test_recovery_official_shortfall_still_falls_to_browser(monkeypatch):
+    _search_with_recovery = _MODULE._search_with_recovery
+    order = []
+
+    def native(client, query, media_type, limit, max_posts=None, attempts_out=None):
+        attempts_out.append({"search_nil_info": {"search_nil_type": "verify_check"}})
+        return {"data": []}, [[{"post_id": "p1"}]]
+
+    def official(client, cli, query, media_type, limit, known_ids, budget, sleep_seconds):
+        order.append("official")
+        return []
+
+    async def browser(*args, **kwargs):
+        order.append("browser")
+        return [[{"post_id": "p9"}]]
+
+    monkeypatch.setattr(_MODULE, "_search_galleries", native)
+    monkeypatch.setattr(_MODULE, "_official_search_galleries", official)
+    monkeypatch.setattr(_MODULE, "_search_via_browser", browser)
+    monkeypatch.setattr(_MODULE, "_official_cli_enabled", lambda: True)
+    monkeypatch.setattr(_MODULE, "_browser_fallback_enabled", lambda: True)
+    galleries = _search_with_recovery(object(), "关键词", "images", 30,
+                                      max_posts=50, account=None, seconds_left=120)
+    assert order == ["official", "browser"]
+    assert [[item["post_id"] for item in gallery] for gallery in galleries] == [["p1"], ["p9"]]
