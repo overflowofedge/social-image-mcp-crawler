@@ -28,7 +28,7 @@ from social_image_mcp.models import Platform
 from social_image_mcp.progress import progress_context
 from social_image_mcp.server import search_images, service
 from scripts.account_login import LoginManager
-from scripts.web_login import WebLoginManager
+from scripts.web_login import WebLoginManager, web_session_path
 
 HTML = (ROOT / "scripts" / "app.html").read_text(encoding="utf-8")
 APP_ID = "social-image-mcp-desktop"
@@ -576,6 +576,13 @@ def _task_report(body: dict, result: dict, elapsed_seconds: float) -> dict:
                       "先点“登录当前站点”保存登录状态后重试。")
             if repeated_images:
                 action = "数量不足的原因见下方“返回了同一张图”的说明，与站点登录无关。"
+            else:
+                session = web_session_path(ROOT, str(body.get("query") or ""))
+                if session and session.is_file():
+                    age_hours = (time.time() - session.stat().st_mtime) / 3600
+                    if age_hours > 6:
+                        action = (f"站点登录态可能已过期（上次保存于 {age_hours:.0f} 小时前）。"
+                                  "先点“登录当前站点”重新登录，再重试。")
         if media == "images" and requested["per_post_limit"] and requested["max_posts"]:
             capacity = requested["per_post_limit"] * requested["max_posts"]
             if requested["images"] > capacity:

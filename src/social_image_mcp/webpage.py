@@ -556,16 +556,14 @@ class WebPageAdapter(PlatformAdapter):
         except asyncio.TimeoutError as exc:
             raise AdapterError("主页访问超时，请稍后重试。") from exc
         warnings.extend(root.warnings)
-        # Render whenever the static HTML had no content images, OR whenever a
-        # site login is in play: PHP sessions are pinned to one backend node,
-        # so the cookie-bearing static fetch and the logged-in browser render
-        # can disagree about what the page contains (guest vs member view).
-        # Running both and letting the URL dedupe below merge them makes the
-        # result independent of which node answered first.
-        has_session = _web_session_for(page_url) is not None
+        # Render whenever the static HTML had no content images: SPA shells
+        # (Nuxt/Discuz-next and friends) still expose navigation links, so a
+        # non-empty links list does not prove the media was server-rendered.
+        # The static fetch already carries the saved site cookies, which is
+        # what unlocks member-gated galleries — a browser render per page
+        # would multiply the run time for no extra content.
         needs_render = not root.items
         needs_render |= request.media_type != "images" and not root.links and not any(item.media_type == "video" for item in root.items)
-        needs_render |= has_session
         if self.render_pages and needs_render:
             try:
                 rendered = await asyncio.wait_for(self._render_page(page_url), timeout=26)
