@@ -9,8 +9,11 @@ extractor attaches that state to every render of the same domain afterwards.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
+import shutil
+import sqlite3
 import threading
 import time
 import uuid
@@ -34,6 +37,142 @@ def web_session_path(root: Path, url: str) -> Path | None:
         return None
     safe = re.sub(r"[^a-z0-9.\-]+", "_", netloc)[:80] or "site"
     return Path(root) / ".cache" / "web-sessions" / f"{safe}.json"
+
+
+def sync_browser_cookies(root: Path, url: str) -> dict:
+    """Import the site session from the user's own Chromium browser profile.
+
+    Many fan sites enforce a single login per account: logging in inside the
+    app window kicks the user out of their own browser and vice versa. Reading
+    the browser's cookie database instead means the app shares the exact
+    session the user already has — no second login, no kicking.
+
+    Requires the browser to be fully closed (the cookie database is
+    exclusively locked while it runs); that is by design, because a fresh
+    copy of the live login is exactly what we want.
+    """
+    import base64
+    import tempfile
+
+    session = web_session_path(root, url)
+    if session is None:
+        return {"ok": False, "state": "invalid",
+                "message": "请先在输入框填写完整 http(s) 网址，再同步浏览器登录状态。"}
+    host = (urlparse(url).hostname or "").lower()
+
+    local = os.getenv("LOCALAPPDATA", "")
+    sources = [
+        ("Edge", Path(local) / "Microsoft/Edge/User Data"),
+        ("Chrome", Path(local) / "Google/Chrome/User Data"),
+    ]
+    errors: list[str] = []
+    for browser_name, user_data in sources:
+        if not user_data.is_dir():
+            errors.append(f"{browser_name} 未安装")
+            continue
+        local_state = user_data / "Local State"
+        if not local_state.is_file():
+            errors.append(f"{browser_name} 缺少 Local State")
+            continue
+        try:
+            state = json.loads(local_state.read_text(encoding="utf-8"))
+            encrypted_key = base64.b64decode(state["os_crypt"]["encrypted_key"])
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{browser_name} Local State 读取失败: {exc}")
+            continue
+
+        import win32crypt
+        try:
+            aes_key = win32crypt.CryptUnprotectData(encrypted_key[5:])[1]
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{browser_name} Cookie 密钥解密失败: {exc}")
+            continue
+
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        def decrypt_value(blob: bytes) -> str:
+            if not blob:
+                return ""
+            if blob[:3] in (b"v10", b"v11"):
+                nonce, ciphertext = blob[3:15], blob[15:]
+                try:
+                    from cryptography.hazmat.backends import default_backend
+                    decrypted = AESGCM(aes_key).decrypt(nonce, ciphertext, None)
+                    return decrypted.decode("utf-8", errors="replace")
+                except Exception:
+                    return ""
+            try:
+                return win32crypt.CryptUnprotectData(blob)[1].decode("utf-8", errors="replace")
+            except Exception:
+                return ""
+
+        cookies: list[dict[str, Any]] = []
+        database_found = False
+        profiles = [entry for entry in user_data.iterdir() if entry.is_dir()
+                    and (entry.name == "Default" or entry.name.startswith("Profile"))]
+        for profile in profiles:
+            database = profile / "Network" / "Cookies"
+            if not database.is_file():
+                database = profile / "Cookies"
+            if not database.is_file():
+                continue
+            database_found = True
+            temporary = Path(tempfile.gettempdir()) / f"cookie-import-{abs(hash(str(database))) % 100000}.db"
+            try:
+                shutil.copyfile(database, temporary)
+            except PermissionError:
+                errors.append(f"{browser_name} 正在运行，Cookie 数据库被锁定；请完全退出 {browser_name} 后重试。")
+                continue
+            try:
+                db = sqlite3.connect(str(temporary))
+                rows = db.execute(
+                    "SELECT host_key, name, value, encrypted_value, path, expires_utc, "
+                    "is_secure, is_httponly, samesite FROM cookies WHERE host_key LIKE ?",
+                    (f"%{host}%",),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                errors.append(f"{browser_name} Cookie 数据库读取失败: {exc}")
+                continue
+            for host_key, name, value, encrypted, path, expires_utc, secure, httponly, samesite in rows:
+                if not value:
+                    value = decrypt_value(encrypted or b"")
+                if not value:
+                    continue
+                cookies.append({
+                    "name": name, "value": value, "domain": host_key,
+                    "path": path or "/",
+                    "expires": _filetime_to_seconds(expires_utc),
+                    "secure": bool(secure), "httpOnly": bool(httponly),
+                    "sameSite": {"1": "Lax", "2": "Strict"}.get(str(samesite), "Lax"),
+                })
+        if cookies:
+            session.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"cookies": cookies, "origins": []}
+            temporary_state = session.with_suffix(session.suffix + ".tmp")
+            temporary_state.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary_state, session)
+            return {"ok": True, "state": "saved",
+                    "message": f"已从 {browser_name} 导入 {len(cookies)} 条站点 Cookie。可直接重新运行采集。",
+                    "session_available": True, "domain": session.stem}
+        if database_found:
+            errors.append(f"{browser_name} 的 Cookie 数据库中没有 {host} 的记录。")
+    detail = "；".join(dict.fromkeys(errors)) or "未找到可读取的浏览器 Cookie 数据库。"
+    return {"ok": False, "state": "failed",
+            "message": f"未能从本机浏览器导入 {host} 的登录状态：{detail}"
+                       "。请改用“登录当前站点”在窗口内登录一次，或确认已在本机浏览器登录该站点并完全关闭浏览器后重试。",
+            "session_available": False, "domain": host}
+
+
+def _filetime_to_seconds(value) -> int:
+    """Chromium stores cookie expiry as Windows FILETIME (100ns since 1601)."""
+    try:
+        filetime = int(value or 0)
+    except (TypeError, ValueError):
+        return -1
+    if filetime <= 0:
+        return -1
+    seconds = filetime / 10_000_000 - 11644473600
+    return int(seconds) if seconds > 0 else -1
 
 
 def _launch_options() -> dict[str, Any]:
@@ -100,6 +239,10 @@ class WebLoginManager:
             thread = threading.Thread(target=self._run, args=(url, session, cancel), daemon=True)
             thread.start()
             return self.status(url)
+
+    def sync_browser_cookies(self, url: str) -> dict:
+        """Import the site session from the user's own browser profile."""
+        return sync_browser_cookies(Path(self.root), url)
 
     def close(self, url: str, only_if_saved: bool = False) -> dict:
         """Ask an active login window to finish saving and close itself.

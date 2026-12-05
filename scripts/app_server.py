@@ -839,7 +839,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/search", "/api/login", "/api/login/cancel", "/api/web-login"}:
+        if path not in {"/api/search", "/api/login", "/api/login/cancel", "/api/web-login", "/api/web-login/sync"}:
             self._send(404, {"error": "not found"}); return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -849,7 +849,7 @@ class Handler(BaseHTTPRequestHandler):
             # with an unread body can reset the connection on Windows, hiding
             # the intended JSON error response from the browser.
             raw_body = self.rfile.read(length)
-            if path.startswith("/api/login") or path == "/api/web-login":
+            if path.startswith("/api/login") or path.startswith("/api/web-login"):
                 origin = self.headers.get("Origin")
                 if origin and (urlparse(origin).scheme != "http" or
                                urlparse(origin).netloc != self.headers.get("Host")):
@@ -862,6 +862,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict) or not str(body.get("url") or "").strip():
                     raise ValueError("站点登录需要先在输入框填写完整 http(s) 网址。")
                 self._send(200, self.web_logins.start(str(body["url"]).strip()))
+                return
+            if path == "/api/web-login/sync":
+                if not isinstance(body, dict) or not str(body.get("url") or "").strip():
+                    raise ValueError("同步浏览器登录状态需要先在输入框填写完整 http(s) 网址。")
+                self._send(200, self.web_logins.sync_browser_cookies(str(body["url"]).strip()))
                 return
             if path.startswith("/api/login"):
                 if not isinstance(body, dict) or not isinstance(body.get("force", False), bool):
