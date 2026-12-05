@@ -85,6 +85,31 @@ if (webLoginButton) webLoginButton.addEventListener("click", async () => {
 });
 queryInput.addEventListener("input", syncWebLoginRow);
 syncWebLoginRow();
+
+if ($("web_sync")) $("web_sync").addEventListener("click", async () => {
+  const url = queryInput.value.trim();
+  const button = $("web_sync");
+  const statusLine = $("web_login_status");
+  button.disabled = true;
+  if (statusLine) statusLine.textContent = "正在从本机浏览器读取该站点的登录 Cookie…（若浏览器正在运行请先完全退出它）";
+  try {
+    const response = await fetch("/api/web-login/sync", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({url})
+    });
+    const data = await response.json();
+    if (statusLine) {
+      statusLine.textContent = data.message || (data.ok ? "同步完成。" : "同步失败。");
+      if (data.state === "saved") {
+        statusLine.textContent = "已同步浏览器登录状态。重新运行采集即可获取登录后的内容。";
+      }
+    }
+  } catch (error) {
+    if (statusLine) statusLine.textContent = `同步失败：${error.message || error}`;
+  } finally {
+    button.disabled = false;
+  }
+});
 document.querySelectorAll('input[name="platform"]').forEach(radio => {
   radio.addEventListener("change", syncPerPostHint);
 });
