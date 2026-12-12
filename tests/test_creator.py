@@ -701,13 +701,18 @@ def test_creator_videos_download_in_sequential_replacement_batches(monkeypatch, 
     assert sum(record["status"] == "downloaded" for record in result["downloads"]) == 5
 
 
-def test_creator_requeues_completed_media_when_output_file_is_missing(tmp_path):
+def test_creator_respects_user_deletions_across_runs(tmp_path):
+    """The manifest is the download ledger: a file the user deleted stays
+    deleted — it must not be silently downloaded again."""
     class Settings:
         cache_path = str(tmp_path / "cache.sqlite3")
         output_dir = str(tmp_path / "out")
         creator_timeout_seconds = 5
+
         def ensure_output_dir(self, value=None):
-            path = Path(value or self.output_dir); path.mkdir(parents=True, exist_ok=True); return path
+            path = Path(value or self.output_dir)
+            path.mkdir(parents=True, exist_ok=True)
+            return path
 
     item = ImageCandidate(id="p1:1", platform=Platform.DOUYIN, image_url="https://img.test/1.jpg", creator_id="sec-1", post_id="p1", media_index=1)
 
@@ -720,21 +725,30 @@ def test_creator_requeues_completed_media_when_output_file_is_missing(tmp_path):
         async def download_many(self, batch, *args, **kwargs):
             self.calls += 1
             path = Path(args[0]) / "images" / "p1.jpg"
-            path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b"ok")
-            return [DownloadRecord(candidate_id=batch[0].id, platform=Platform.DOUYIN, image_url=batch[0].image_url, path=str(path), sha256=__import__("hashlib").sha256(b"ok").hexdigest(), status="downloaded")]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"ok")
+            return [DownloadRecord(
+                candidate_id=batch[0].id, platform=Platform.DOUYIN,
+                image_url=batch[0].image_url, path=str(path),
+                sha256=__import__("hashlib").sha256(b"ok").hexdigest(),
+                status="downloaded")]
 
     async def run():
-        downloader = Downloader(); service = CreatorImageService(Settings(), Sources(), downloader)
-        request = CreatorFetchRequest(platform=Platform.DOUYIN, creator_id="Gracebb0722", max_posts=1, max_images=1, download=True, resume=False)
-        first = await service.fetch(request.model_copy(update={"resume": True}))
-        Path(first["downloads"][0]["path"]).unlink()
-        second = await service.fetch(request.model_copy(update={"resume": True}))
-        return downloader, first, second
+        downloader = Downloader()
+        service = CreatorImageService(Settings(), Sources(), downloader)
+        request = CreatorFetchRequest(platform=Platform.DOUYIN, creator_id="Gracebb0722", max_posts=1, max_images=1, download=True, resume=True)
+        first = await service.fetch(request)
+        assert first["downloads"][0]["status"] == "downloaded"
+        deleted_file = Path(first["downloads"][0]["path"])
+        deleted_file.unlink()  # the user deletes an image they did not like
 
-    downloader, first, second = asyncio.run(run())
-    assert first["downloads"][0]["status"] == "downloaded"
-    assert second["downloads"][0]["status"] == "downloaded"
-    assert downloader.calls == 2
+        second = await service.fetch(request)
+        assert downloader.calls == 1  # the deleted image is not re-downloaded
+        assert not deleted_file.exists()
+        return second
+
+    second = asyncio.run(run())
+    assert [str(record.get("path") or "") for record in second.get("downloads", [])] == []
 
 
 def test_creator_protocol_accepts_xhs_notes():
