@@ -122,6 +122,32 @@ class CreatorImageService:
         return f"{item.get('post_id') or item.get('id')}:{item.get('media_index') or 1}"
 
     @classmethod
+    def _all_saved_manifest_keys(cls, output: Path) -> set[str]:
+        """Keys of every image ever saved into this job folder.
+
+        The manifest is the authority for incremental runs: a record stays in
+        it even after the user deletes the file, and a deliberately deleted
+        image must not be downloaded again.
+        """
+        manifest = output / "manifest.jsonl"
+        keys: set[str] = set()
+        try:
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("status") not in {"downloaded", "existing"}:
+                    continue
+                keys.add(
+                    f"{record.get('post_id') or record.get('candidate_id')}:"
+                    f"{record.get('media_type') or 'image'}:{record.get('media_index') or 1}"
+                )
+        except OSError:
+            pass
+        return keys
+
+    @classmethod
     def _valid_manifest_keys(cls, output: Path) -> set[str]:
         """Trust only completed files that still exist in this job directory."""
         manifest = output / "manifest.jsonl"
@@ -418,23 +444,10 @@ class CreatorImageService:
         manifest_exists = (output / "manifest.jsonl").is_file()
         completed_records = state.get("completed_records") if isinstance(state.get("completed_records"), dict) else {}
         valid_completed: set[str] = set()
-        stale_completed = {
-            key for key, value in normalized_catalog.items()
-            if (key in previous_completed or self._legacy_media_key(value) in previous_completed)
-            and not self._completed_media_is_valid(
-                key, value, manifest_valid, manifest_exists, completed_records, output,
-            )
-        }
         for key, value in normalized_catalog.items():
-            if (key in previous_completed or self._legacy_media_key(value) in previous_completed) and key not in stale_completed:
+            if key in previous_completed or self._legacy_media_key(value) in previous_completed:
                 valid_completed.add(key)
         state["completed"] = sorted(valid_completed)
-        if stale_completed:
-            pending_state = {self._media_key(value): value for value in state.get("pending") or [] if isinstance(value, dict)}
-            for key in stale_completed:
-                if key in normalized_catalog and key not in pending_state:
-                    pending_state[key] = normalized_catalog[key]
-            state["pending"] = list(pending_state.values())
         if normalized_catalog:
             state["catalog"] = normalized_catalog
         warnings = []
@@ -513,10 +526,15 @@ class CreatorImageService:
             # work: the durable completed set is file-validated above, so
             # items still on disk are dropped from the rebuilt queue and the
             # requested count is filled with fresh candidates first.
+            # The manifest is the download ledger: everything recorded in it
+            # (successfully saved at least once) is already owned, whether or
+            # not the file is still on disk — the user may have deleted it on
+            # purpose, and re-downloading would bring it right back.
+            saved_keys = self._all_saved_manifest_keys(output)
             fresh = [
                 item for item in valid
-                if self._media_key(item) not in valid_completed
-                and self._legacy_media_key(item) not in valid_completed
+                if self._media_key(item) not in saved_keys
+                and self._legacy_media_key(item) not in saved_keys
             ]
             skipped_existing = len(valid) - len(fresh)
             if skipped_existing:
