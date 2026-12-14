@@ -268,12 +268,26 @@ class ImageDownloader:
         lock = asyncio.Lock()
         manifest = output_dir / "manifest.jsonl"
         existing: dict[tuple[str, str, str, int, str], DownloadRecord] = {}
-        if resume and manifest.exists():
+        # Every media ever saved into this folder. The manifest is the
+        # authority on what has been downloaded: its records outlive the
+        # files, because the user deletes or moves what they do not want, and
+        # fetching such media again would bring it right back. The scan is
+        # not tied to ``resume`` for that reason.
+        saved_keys: set[tuple[str, str, str, int, str]] = set()
+        if manifest.exists():
             lines = await asyncio.to_thread(manifest.read_text, "utf-8")
             for line in lines.splitlines():
                 try:
                     record = DownloadRecord.model_validate_json(line)
                     if not record.path or not record.sha256:
+                        continue
+                    if record.status in {"downloaded", "existing"}:
+                        saved_keys.add(_record_key(record))
+                        # The exact bytes the user already received count even
+                        # after they deleted the file: the same file under
+                        # another post ID is still a duplicate.
+                        seen_hashes.setdefault(_record_scope(record), set()).add(record.sha256)
+                    if not resume:
                         continue
                     path = Path(record.path)
                     if not await asyncio.to_thread(_file_matches_sha256, path, record.sha256, record.size_bytes):
@@ -282,10 +296,11 @@ class ImageDownloader:
                     if (record.width or 0) < max(min_width, content_minimum) or (record.height or 0) < max(min_height, content_minimum):
                         continue
                     existing[_record_key(record)] = record
-                    scope = _record_scope(record)
-                    seen_hashes.setdefault(scope, set()).add(record.sha256)
+                    # Near-duplicates are judged against files still on disk
+                    # only: a deleted picture must not veto merely similar new
+                    # ones, flat images share an average hash.
                     if record.perceptual_hash:
-                        index = seen_perceptual.setdefault(scope, _PerceptualIndex())
+                        index = seen_perceptual.setdefault(_record_scope(record), _PerceptualIndex())
                         index.add(int(record.perceptual_hash, 16), record.post_id or record.candidate_id)
                 except (ValueError, OSError):
                     continue
@@ -306,6 +321,15 @@ class ImageDownloader:
                         except OSError:
                             pass
                     record = previous.model_copy(update=updates)
+                elif _item_key(item) in saved_keys:
+                    # Saved before and no longer in the folder (deleted or
+                    # moved by the user): skip it instead of downloading it a
+                    # second time, so the target is filled with new media.
+                    record = DownloadRecord(
+                        candidate_id=item.id, platform=item.platform,
+                        image_url=item.image_url, media_type=item.media_type,
+                        status="duplicate",
+                    )
                 else:
                     record = await self._download_one(item, output_dir, seen_hashes, seen_perceptual, lock, min_width, min_height)
                 record = record.model_copy(update={

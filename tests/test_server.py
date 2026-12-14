@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 from social_image_mcp import server
 from social_image_mcp.models import DownloadRecord, ImageCandidate, Platform
@@ -139,6 +140,87 @@ def test_search_continues_beyond_old_three_times_reserve_until_success(monkeypat
 
     assert sum(item["status"] == "downloaded" for item in result["downloads"]) == 4
     assert result["downloads"][-1]["candidate_id"] == "v16"
+
+
+def test_search_download_keeps_user_deletions_and_fills_the_target_with_new_media(monkeypatch, tmp_path):
+    """A keyword search lands in the same account folder as the creator flow.
+
+    Re-running it must read that folder's manifest first: a file the user
+    deleted is not fetched again, and its slot goes to the next candidate.
+    """
+    import io
+    import random
+
+    import httpx
+    from PIL import Image
+
+    from social_image_mcp.downloader import ImageDownloader
+
+    def image(seed):
+        # Solid colours share one average hash and read as near-duplicates.
+        buffer = io.BytesIO()
+        Image.frombytes("RGB", (48, 32), random.Random(seed).randbytes(48 * 32 * 3)).save(buffer, format="JPEG")
+        return buffer.getvalue()
+
+    payloads = {f"https://img.test/{index}.jpg": image(index) for index in (1, 2, 3)}
+    fetched = []
+
+    def handler(request):
+        fetched.append(str(request.url))
+        return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=payloads[str(request.url)], request=request)
+
+    class Settings:
+        image_download_batch_size = 10
+        video_download_batch_size = 3
+        image_download_concurrency = 1
+        video_download_concurrency = 1
+
+        @staticmethod
+        def ensure_output_dir(value=None):
+            return tmp_path / "out"
+
+    class Service:
+        settings = Settings()
+
+        def __init__(self):
+            self.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        async def search(self, request):
+            return {"items": [
+                ImageCandidate(
+                    id=f"p{index}:1", platform=Platform.DOUYIN, image_url=f"https://img.test/{index}.jpg",
+                    creator_id="sec-1", creator_name="测试账号", post_id=f"p{index}", media_index=1,
+                ).model_dump(mode="json")
+                for index in (1, 2, 3)
+            ]}
+
+        async def download(self, items, output_dir, concurrency, min_width, min_height, *, resume=False):
+            return await ImageDownloader(self.client).download_many(
+                items, output_dir, concurrency, min_width, min_height, resume=resume,
+            )
+
+    service = Service()
+    monkeypatch.setattr(server, "service", service)
+
+    async def run():
+        first = await server.search_images(
+            query="测试账号", platforms=["douyin"], image_limit=2, max_results=2,
+            max_posts=20, download=True, output_dir=str(tmp_path / "out"),
+        )
+        removed = Path(first["downloads"][0]["path"])
+        removed.unlink()
+        second = await server.search_images(
+            query="测试账号", platforms=["douyin"], image_limit=2, max_results=2,
+            max_posts=20, download=True, output_dir=str(tmp_path / "out"),
+        )
+        await service.client.aclose()
+        return [record["status"] for record in first["downloads"]], removed, second
+
+    first_statuses, removed, second = asyncio.run(run())
+    assert first_statuses == ["downloaded", "downloaded"]
+    assert [record["status"] for record in second["downloads"]] == ["duplicate", "existing", "downloaded"]
+    assert not removed.exists()
+    assert sorted(fetched) == ["https://img.test/1.jpg", "https://img.test/2.jpg", "https://img.test/3.jpg"]
 
 
 def test_download_images_batches_images_and_videos_per_account(monkeypatch, tmp_path):
