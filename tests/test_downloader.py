@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import io
+import random
 from pathlib import Path
 import re
 
@@ -254,6 +255,108 @@ def test_downloader_resume_reuses_verified_existing_file(tmp_path):
             assert second[0].status == "existing"
 
     asyncio.run(run())
+
+
+def test_downloader_never_downloads_twice_what_the_manifest_already_records(tmp_path):
+    """The manifest, not the folder, decides what has been downloaded.
+
+    A file the user deleted on purpose stays deleted: the next run skips it
+    and spends the request on media that is not in the manifest yet.
+    """
+    def noise(seed):
+        # Solid colours share one average hash; texture keeps the two works apart.
+        buffer = io.BytesIO()
+        Image.frombytes("RGB", (48, 32), random.Random(seed).randbytes(48 * 32 * 3)).save(buffer, format="JPEG")
+        return buffer.getvalue()
+
+    payloads = {"https://example.test/a.jpg": noise(1), "https://example.test/b.jpg": noise(2)}
+    fetched = []
+
+    def handler(request):
+        fetched.append(str(request.url))
+        return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=payloads[str(request.url)], request=request)
+
+    removed = ImageCandidate(
+        id="post-a:1", platform=Platform.DOUYIN, image_url="https://example.test/a.jpg",
+        creator_id="sec-1", post_id="post-a", media_index=1,
+    )
+    fresh = ImageCandidate(
+        id="post-b:1", platform=Platform.DOUYIN, image_url="https://example.test/b.jpg",
+        creator_id="sec-1", post_id="post-b", media_index=1,
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            downloader = ImageDownloader(client)
+            first = await downloader.download_many([removed], tmp_path, resume=True)
+            removed_path = Path(first[0].path)
+            removed_path.unlink()
+            second = await downloader.download_many([removed, fresh], tmp_path, resume=True)
+            # The scan is not tied to resume: a caller that starts over must
+            # still respect the ledger of this folder.
+            third = await downloader.download_many([removed], tmp_path, resume=False)
+            return removed_path, second, third
+
+    removed_path, second, third = asyncio.run(run())
+    assert [record.status for record in second] == ["duplicate", "downloaded"]
+    assert second[0].path is None
+    assert not removed_path.exists()
+    assert third[0].status == "duplicate"
+    assert fetched == ["https://example.test/a.jpg", "https://example.test/b.jpg"]
+
+
+def test_downloader_downloads_again_once_the_manifest_is_gone(tmp_path):
+    buffer = io.BytesIO()
+    Image.new("RGB", (40, 30), "blue").save(buffer, format="JPEG")
+    fetched = []
+
+    def handler(request):
+        fetched.append(str(request.url))
+        return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=buffer.getvalue(), request=request)
+
+    item = ImageCandidate(id="post-a:1", platform=Platform.DOUYIN, image_url="https://example.test/a.jpg", creator_id="sec-1", post_id="post-a", media_index=1)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            downloader = ImageDownloader(client)
+            first = await downloader.download_many([item], tmp_path, resume=True)
+            Path(first[0].path).unlink()
+            skipped = await downloader.download_many([item], tmp_path, resume=True)
+            # Removing the ledger is the explicit way to ask for a file again.
+            (tmp_path / "manifest.jsonl").unlink()
+            again = await downloader.download_many([item], tmp_path, resume=True)
+            return [record.status for record in skipped + again]
+
+    assert asyncio.run(run()) == ["duplicate", "downloaded"]
+    assert len(fetched) == 2
+
+
+def test_downloader_skips_a_repost_of_media_the_user_deleted(tmp_path):
+    """Deleting a picture is a verdict on the picture, not on one post ID."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (40, 30), "blue").save(buffer, format="JPEG")
+    fetched = []
+
+    def handler(request):
+        fetched.append(str(request.url))
+        return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=buffer.getvalue(), request=request)
+
+    original = ImageCandidate(id="post-a:1", platform=Platform.DOUYIN, image_url="https://example.test/a.jpg", creator_id="sec-1", post_id="post-a", media_index=1)
+    repost = ImageCandidate(id="post-b:1", platform=Platform.DOUYIN, image_url="https://example.test/b.jpg", creator_id="sec-1", post_id="post-b", media_index=1)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            downloader = ImageDownloader(client)
+            first = await downloader.download_many([original], tmp_path, resume=True)
+            Path(first[0].path).unlink()
+            return (await downloader.download_many([repost], tmp_path, resume=True))[0]
+
+    record = asyncio.run(run())
+    assert record.status == "duplicate"
+    assert record.path is None
+    assert list((tmp_path / "images").iterdir()) == []
+    # Bytes are only known once fetched; the repost is discarded afterwards.
+    assert fetched == ["https://example.test/a.jpg", "https://example.test/b.jpg"]
 
 
 def test_downloader_names_work_with_timestamp_id_title_and_media_namespace(tmp_path):
