@@ -45,6 +45,29 @@ def _configure_stdio() -> None:
             pass
 
 
+async def _launch_browser(playwright: Any, options: dict[str, Any]) -> Any:
+    """Launch Chromium, or an installed Edge/Chrome when it is not available.
+
+    start_app.ps1 hands the desktop app a browser channel, but MCP and CLI
+    launches get none, and a fresh install has not downloaded Playwright's
+    bundled Chromium yet. The system browser serves the same pages.
+    """
+    candidates = [dict(options)]
+    if "executable_path" not in options:
+        candidates += [{**options, "channel": channel} for channel in ("msedge", "chrome")]
+    message = ""
+    for index, candidate in enumerate(candidates):
+        try:
+            return await playwright.chromium.launch(**candidate)
+        except Exception as exc:
+            message = str(exc)
+            # Only a missing browser justifies another one; any other failure
+            # of the configured launch is reported as it always was.
+            if index == 0 and "Executable doesn't exist" not in message and "channel" not in message.lower():
+                raise
+    raise RuntimeError(f"no usable browser for the Douyin browser route: {message.splitlines()[0][:200]}")
+
+
 def _configure_browser_runtime() -> None:
     """Use an installed Edge channel when Playwright's bundled Chromium is absent."""
     channel = os.getenv("DOUYIN_BROWSER_CHANNEL") or os.getenv("BROWSER_CHANNEL")
@@ -66,7 +89,7 @@ def _configure_browser_runtime() -> None:
             options["channel"] = channel
         elif executable:
             options["executable_path"] = executable
-        browser = await signature._SIGN_PW.chromium.launch(**options)
+        browser = await _launch_browser(signature._SIGN_PW, options)
         context = await browser.new_context()
         page = await context.new_page()
         await page.goto("https://www.douyin.com/", wait_until="domcontentloaded")
@@ -289,7 +312,7 @@ async def _search_via_browser(query: str, media_type: str, limit: int, post_budg
         launch_options["channel"] = os.getenv("DOUYIN_BROWSER_CHANNEL") or os.getenv("BROWSER_CHANNEL")
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**launch_options)
+        browser = await _launch_browser(playwright, launch_options)
         context_options: dict[str, Any] = {"viewport": {"width": 1440, "height": 1000}}
         if storage_state:
             context_options["storage_state"] = str(storage_state)
@@ -754,8 +777,15 @@ def _search_with_recovery(client: Any, query: str, media_type: str, limit: int, 
     return galleries
 
 
-def _fetch_creator(client: Any, request: CreatorFetchRequest) -> dict[str, Any]:
-    identity = douyin_identity(client, request.profile_url or request.creator_id or request.creator_name, nickname=bool(request.creator_name))
+def _creator_identity(client: Any, request: CreatorFetchRequest) -> Any:
+    return douyin_identity(
+        client, request.profile_url or request.creator_id or request.creator_name,
+        nickname=bool(request.creator_name), known_sec_uid=request.known_creator_id,
+    )
+
+
+def _fetch_creator(client: Any, request: CreatorFetchRequest, identity: Any = None) -> dict[str, Any]:
+    identity = identity or _creator_identity(client, request)
     collector = CreatorCollector(identity, request)
     while True:
         try:
@@ -945,7 +975,7 @@ async def _fetch_creator_via_browser(request: CreatorFetchRequest, account: str 
         launch_options["channel"] = os.getenv("DOUYIN_BROWSER_CHANNEL") or os.getenv("BROWSER_CHANNEL")
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**launch_options)
+        browser = await _launch_browser(playwright, launch_options)
         context_options: dict[str, Any] = {"viewport": {"width": 1440, "height": 1000}}
         if storage_state:
             context_options["storage_state"] = str(storage_state)
@@ -1099,14 +1129,23 @@ def _browser_fallback_enabled() -> bool:
 def _fetch_creator_with_fallback(client: Any, request: CreatorFetchRequest, account: str | None = None) -> dict[str, Any]:
     """Use dy-cli's native API route first, then browser capture when it is blocked."""
     http_error: Exception | None = None
+    identity = None
     try:
-        return _fetch_creator(client, request)
+        identity = _creator_identity(client, request)
+        return _fetch_creator(client, request, identity)
     except Exception as exc:
         http_error = exc
 
     if not _browser_fallback_enabled():
         raise RuntimeError(f"dy-cli native creator route failed: {http_error}") from http_error
 
+    if identity is not None:
+        # The account is settled: the browser only has to reach its timeline.
+        # Repeating a nickname lookup there means the user-search page, which
+        # headless mode cannot pass, and hides the real failure (the timeline).
+        request = request.model_copy(update={
+            "profile_url": identity.profile_url, "creator_name": None, "creator_id": None,
+        })
     try:
         result = asyncio.get_event_loop().run_until_complete(_fetch_creator_via_browser(request, account))
         if http_error and result.get("warnings") is None:

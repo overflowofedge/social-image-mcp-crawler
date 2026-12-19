@@ -1,5 +1,7 @@
 import asyncio
 import io
+import json
+import sqlite3
 import time
 from pathlib import Path
 import httpx
@@ -157,6 +159,97 @@ def test_douyin_identity_uses_first_confirmed_ranked_exact_nickname():
     identity = douyin_identity(Client(), "同名账号", nickname=True)
     assert identity.canonical_id == "sec-ranked"
     assert identity.matched_by == "ranked_exact_account_name"
+
+
+def test_douyin_identity_prefers_the_account_already_downloaded_under_the_name():
+    """Douyin's user search drops the exact match under risk control and
+    several accounts can share a name; the account a folder already holds
+    under the name settles the identity without any search."""
+    calls = []
+
+    class Client:
+        def search_users(self, value, count=20, offset=0):
+            calls.append(("search_users", offset))
+            return {"user_list": [{"user_info": {"sec_uid": "sec-impostor", "nickname": value}}]}
+
+        def get_user_profile(self, sec_uid):
+            calls.append(("profile", sec_uid))
+            return {"sec_uid": sec_uid, "nickname": "放学小野猪" if sec_uid == "sec-known" else "同名小号"}
+
+    identity = douyin_identity(Client(), "放学小野猪", nickname=True, known_sec_uid="sec-known")
+    assert identity.canonical_id == "sec-known"
+    assert identity.matched_by == "known_account"
+    assert calls == [("profile", "sec-known")]
+
+
+def test_douyin_identity_searches_again_when_the_known_account_was_renamed():
+    class Client:
+        def search_users(self, value, count=20):
+            return {"user_list": [{"user_info": {"sec_uid": "sec-1", "nickname": value}}]}
+
+        def get_user_profile(self, sec_uid):
+            return {"sec_uid": sec_uid, "nickname": "新名字" if sec_uid == "sec-old" else "放学小野猪"}
+
+    identity = douyin_identity(Client(), "放学小野猪", nickname=True, known_sec_uid="sec-old")
+    assert identity.canonical_id == "sec-1"
+    assert identity.matched_by == "exact_account_name"
+
+
+def test_douyin_identity_pages_the_user_search_until_the_exact_nickname_appears(monkeypatch):
+    from social_image_mcp import creator_protocol
+
+    monkeypatch.setattr(creator_protocol.time, "sleep", lambda seconds: None)
+    pages = {
+        0: {"has_more": True, "user_list": [{"user_info": {"sec_uid": "sec-fuzzy", "nickname": "韵韵"}}]},
+        20: {"has_more": True, "user_list": [{"user_info": {"sec_uid": "sec-exact", "nickname": "韵韵早点睡"}}]},
+    }
+    offsets = []
+
+    class Client:
+        def search_users(self, value, count=20, offset=0):
+            offsets.append(offset)
+            return pages[offset]
+
+        def get_user_profile(self, sec_uid):
+            return {"sec_uid": sec_uid, "nickname": "韵韵早点睡"}
+
+    identity = douyin_identity(Client(), "韵韵早点睡", nickname=True)
+    assert identity.canonical_id == "sec-exact"
+    assert offsets == [0, 20]
+
+
+def test_douyin_identity_stops_paging_when_douyin_demands_a_verification(monkeypatch):
+    from social_image_mcp import creator_protocol
+
+    monkeypatch.setattr(creator_protocol.time, "sleep", lambda seconds: None)
+    offsets = []
+
+    class Client:
+        def search_users(self, value, count=20, offset=0):
+            offsets.append(offset)
+            if offset == 0:
+                return {"has_more": True, "user_list": [{"user_info": {"sec_uid": "sec-fuzzy", "nickname": "韵韵"}}]}
+            return {"has_more": 0, "user_list": [], "search_nil_info": {"search_nil_type": "verify_check"}}
+
+    with pytest.raises(ValueError, match="creator_identity_unresolved.*verify_check"):
+        douyin_identity(Client(), "韵韵早点睡", nickname=True)
+    assert offsets == [0, 20]
+
+
+def test_douyin_identity_gives_up_after_a_bounded_number_of_user_search_pages(monkeypatch):
+    from social_image_mcp import creator_protocol
+
+    monkeypatch.setattr(creator_protocol.time, "sleep", lambda seconds: None)
+    offsets = []
+
+    class Client:
+        def search_users(self, value, count=20, offset=0):
+            offsets.append(offset)
+            return {"has_more": True, "user_list": [{"user_info": {"sec_uid": f"sec-fuzzy-{offset}", "nickname": "韵韵"}}]}
+
+    with pytest.raises(ValueError, match="creator_identity_unresolved"):
+        douyin_identity(Client(), "韵韵早点睡", nickname=True)
+    assert offsets == [0, 20, 40]
 
 
 def test_creator_collector_hard_filters_author_and_keeps_media_order():
@@ -749,6 +842,105 @@ def test_creator_respects_user_deletions_across_runs(tmp_path):
 
     second = asyncio.run(run())
     assert [str(record.get("path") or "") for record in second.get("downloads", [])] == []
+
+
+def test_creator_nickname_run_hands_the_folder_account_to_the_source(tmp_path):
+    """Once a nickname folder holds one account, later runs name that account
+    to the source instead of relying on Douyin's user search, and the
+    checkpoint of the job does not change because of it."""
+    class Settings:
+        cache_path = str(tmp_path / "cache.sqlite3")
+        output_dir = str(tmp_path / "out")
+        creator_timeout_seconds = 5
+
+        def ensure_output_dir(self, value=None):
+            path = Path(value or self.output_dir)
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+
+    class Sources:
+        requests = []
+
+        async def fetch_creator(self, request):
+            self.requests.append(request)
+            return CreatorSourceResult(identity=_identity(), items=[], posts_fetched=0, post_ids=(), pages_fetched=0)
+
+    class Downloader:
+        async def download_many(self, batch, *args, **kwargs):
+            return []
+
+    async def run():
+        service = CreatorImageService(Settings(), Sources(), Downloader())
+        request = CreatorFetchRequest(platform=Platform.DOUYIN, creator_name="放学小野猪", max_posts=1, max_images=1, download=False, resume=False)
+        first = await service.fetch(request)
+        # A keyword run filled this folder in the meantime: its manifest names the account.
+        output = tmp_path / "out" / "douyin" / "放学小野猪"
+        output.mkdir(parents=True, exist_ok=True)
+        for creator_id in ("sec-1", "sec-1"):
+            (output / "manifest.jsonl").open("a", encoding="utf-8").write(json.dumps({
+                "status": "downloaded", "creator_id": creator_id, "post_id": "p1",
+                "media_type": "image", "media_index": 1, "path": str(output / "images" / "p1.jpg"),
+            }) + "\n")
+        second = await service.fetch(request)
+        # Two accounts in one folder name neither of them.
+        (output / "manifest.jsonl").open("a", encoding="utf-8").write(json.dumps({
+            "status": "downloaded", "creator_id": "sec-2", "post_id": "p2",
+            "media_type": "image", "media_index": 1, "path": str(output / "images" / "p2.jpg"),
+        }) + "\n")
+        await service.fetch(request)
+        return first["checkpoint"], second["checkpoint"]
+
+    first_checkpoint, second_checkpoint = asyncio.run(run())
+    assert [request.known_creator_id for request in Sources.requests] == [None, "sec-1", None]
+    assert second_checkpoint == first_checkpoint
+
+
+def test_creator_resume_advances_its_own_checkpoint(tmp_path):
+    """A resumed run must save back under its own checkpoint key. The catalog
+    loop once reused ``key`` as its loop variable, so a resumed run was stored
+    under a media key and the real checkpoint stayed frozen at its first run:
+    every later run re-selected the same batch and never reached new media."""
+    class Settings:
+        cache_path = str(tmp_path / "cache.sqlite3")
+        output_dir = str(tmp_path / "out")
+        creator_timeout_seconds = 5
+
+        def ensure_output_dir(self, value=None):
+            path = Path(value or self.output_dir)
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+
+    candidates = [
+        ImageCandidate(id=f"p{index}:1", platform=Platform.DOUYIN, image_url=f"https://img.test/{index}.jpg",
+                       creator_id="sec-1", post_id=f"p{index}", media_index=1)
+        for index in range(1, 7)
+    ]
+
+    class Sources:
+        async def fetch_creator(self, request):
+            return CreatorSourceResult(identity=_identity(), items=candidates, posts_fetched=len(candidates),
+                                       post_ids=tuple(item.post_id for item in candidates), pages_fetched=1)
+
+    class Downloader:
+        runs = []
+
+        async def download_many(self, batch, *args, **kwargs):
+            self.runs.append([item.post_id for item in batch])
+            return [DownloadRecord(candidate_id=item.id, platform=Platform.DOUYIN, image_url=item.image_url,
+                                   path=str(tmp_path / f"{item.id}.jpg"), status="downloaded") for item in batch]
+
+    async def run():
+        downloader = Downloader()
+        service = CreatorImageService(Settings(), Sources(), downloader)
+        request = CreatorFetchRequest(platform=Platform.DOUYIN, creator_id="Gracebb0722",
+                                      max_posts=6, max_images=2, download=True, resume=True)
+        for _ in range(3):
+            await service.fetch(request)
+        return downloader.runs
+
+    assert asyncio.run(run()) == [["p1", "p2"], ["p3", "p4"], ["p5", "p6"]]
+    with sqlite3.connect(str(tmp_path / "cache.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM creator_jobs").fetchone()[0] == 1
 
 
 def test_creator_protocol_accepts_xhs_notes():

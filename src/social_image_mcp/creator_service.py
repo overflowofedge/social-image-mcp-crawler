@@ -121,6 +121,22 @@ class CreatorImageService:
             return f"{item.post_id or item.id}:{item.media_index or 1}"
         return f"{item.get('post_id') or item.get('id')}:{item.get('media_index') or 1}"
 
+    @staticmethod
+    def _saved_manifest_records(output: Path) -> list[dict]:
+        """Manifest records of media successfully saved into this job folder."""
+        records: list[dict] = []
+        try:
+            for line in (output / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and record.get("status") in {"downloaded", "existing"}:
+                    records.append(record)
+        except OSError:
+            pass
+        return records
+
     @classmethod
     def _all_saved_manifest_keys(cls, output: Path) -> set[str]:
         """Keys of every image ever saved into this job folder.
@@ -129,23 +145,26 @@ class CreatorImageService:
         it even after the user deletes the file, and a deliberately deleted
         image must not be downloaded again.
         """
-        manifest = output / "manifest.jsonl"
-        keys: set[str] = set()
-        try:
-            for line in manifest.read_text(encoding="utf-8").splitlines():
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if record.get("status") not in {"downloaded", "existing"}:
-                    continue
-                keys.add(
-                    f"{record.get('post_id') or record.get('candidate_id')}:"
-                    f"{record.get('media_type') or 'image'}:{record.get('media_index') or 1}"
-                )
-        except OSError:
-            pass
-        return keys
+        return {
+            f"{record.get('post_id') or record.get('candidate_id')}:"
+            f"{record.get('media_type') or 'image'}:{record.get('media_index') or 1}"
+            for record in cls._saved_manifest_records(output)
+        }
+
+    @classmethod
+    def _known_creator_id(cls, output: Path) -> str | None:
+        """The one account this folder has been filled from, if there is exactly one.
+
+        A nickname is an unstable key: Douyin's user search drops the exact
+        match under risk control, and several accounts can share one name.
+        The account already downloaded under this name settles both.
+        """
+        creators = {
+            str(record["creator_id"])
+            for record in cls._saved_manifest_records(output)
+            if record.get("creator_id")
+        }
+        return creators.pop() if len(creators) == 1 else None
 
     @classmethod
     def _valid_manifest_keys(cls, output: Path) -> set[str]:
@@ -370,7 +389,7 @@ class CreatorImageService:
     async def _fetch(self, request: CreatorFetchRequest) -> dict:
         target = creator_target(request.platform.value, request.profile_url or request.creator_id) if not request.creator_name else request.creator_name.strip()
         safe_target = self.storage.account_name(request.platform, query=target)
-        scope = request.model_dump(mode="json", exclude={"max_posts", "max_images", "creator_id", "profile_url", "output_dir", "download", "resume", "max_concurrency"})
+        scope = request.model_dump(mode="json", exclude={"max_posts", "max_images", "creator_id", "profile_url", "output_dir", "download", "resume", "max_concurrency", "known_creator_id"})
         # Keep creator downloads in a short, account-specific layout:
         # downloads/<platform>/<account>/<images|videos>.
         output = self.settings.ensure_output_dir(request.output_dir or str(Path(self.settings.output_dir) / request.platform.value / safe_target)).resolve()
@@ -432,9 +451,8 @@ class CreatorImageService:
             state.setdefault("completed", [])
             state.setdefault("completed_records", {})
         previous_completed = set(str(value) for value in state.get("completed") or [])
-        # Migrate old checkpoints and invalidate entries whose file disappeared
-        # from this desktop output directory. Missing files are requeued from
-        # the durable catalog instead of being reported as successful.
+        # Migrate old checkpoints: carry completed keys over to the normalized
+        # media keys, dropping entries that are no longer in the catalog.
         catalog_state = state.get("catalog") if isinstance(state.get("catalog"), dict) else {}
         normalized_catalog: dict[str, dict] = {}
         for value in catalog_state.values():
@@ -444,9 +462,12 @@ class CreatorImageService:
         manifest_exists = (output / "manifest.jsonl").is_file()
         completed_records = state.get("completed_records") if isinstance(state.get("completed_records"), dict) else {}
         valid_completed: set[str] = set()
-        for key, value in normalized_catalog.items():
-            if key in previous_completed or self._legacy_media_key(value) in previous_completed:
-                valid_completed.add(key)
+        # ``key`` is the checkpoint key and is reused by every save below:
+        # never shadow it here, or a resumed run is stored under a media key
+        # and its real checkpoint never advances past the first run.
+        for catalog_key, value in normalized_catalog.items():
+            if catalog_key in previous_completed or self._legacy_media_key(value) in previous_completed:
+                valid_completed.add(catalog_key)
         state["completed"] = sorted(valid_completed)
         if normalized_catalog:
             state["catalog"] = normalized_catalog
@@ -461,6 +482,10 @@ class CreatorImageService:
         if not state["pending"] and (not state["exhausted"] or request.resume):
             source_data = request.model_dump(mode="python")
             source_data["cursor"] = state["cursor"]
+            # A nickname lookup that relies on the platform's user search fails
+            # exactly when the user is busy: that endpoint degrades first. Name
+            # the account this folder already holds so the source can skip it.
+            source_data["known_creator_id"] = self._known_creator_id(output) if request.creator_name else None
             # A successful first lookup resolves a Douyin handle to sec_uid.
             # Resume with that canonical profile URL so search_users is not
             # repeated on every page or download retry.

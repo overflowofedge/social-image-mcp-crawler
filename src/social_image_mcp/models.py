@@ -67,6 +67,9 @@ class CreatorFetchRequest(BaseModel):
     download: bool = True
     output_dir: str | None = None
     resume: bool = True
+    # Set by the service, never by the caller: the account the job folder has
+    # already been filled from, so a nickname needs no platform user search.
+    known_creator_id: str | None = Field(default=None, min_length=1, max_length=500)
     min_width: int = Field(default=0, ge=0, le=20000)
     min_height: int = Field(default=0, ge=0, le=20000)
     max_concurrency: int = Field(default=5, ge=1, le=20)
