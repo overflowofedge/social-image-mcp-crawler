@@ -235,6 +235,134 @@ def test_douyin_profile_share_is_resolved_before_creator_collection(monkeypatch)
     assert _creator_items_from_profile_share(FakeClient(), "https://v.douyin.com/home/", 3) == [candidate]
 
 
+def test_douyin_creator_route_names_the_folder_account_to_the_identity_lookup(monkeypatch):
+    from social_image_mcp.models import CreatorFetchRequest, CreatorIdentity, Platform
+
+    seen = {}
+
+    def fake_identity(client, requested, nickname=False, known_sec_uid=None):
+        seen.update(requested=requested, nickname=nickname, known_sec_uid=known_sec_uid)
+        return CreatorIdentity(platform=Platform.DOUYIN, requested_id=requested, canonical_id="sec-known",
+                               source="test", matched_by="known_account")
+
+    class Client:
+        def get_user_posts(self, sec_uid, max_cursor, count):
+            return {"aweme_list": [], "max_cursor": 0, "has_more": 0}
+
+    monkeypatch.setattr(_MODULE, "douyin_identity", fake_identity)
+    request = CreatorFetchRequest(platform="douyin", creator_name="放学小野猪", known_creator_id="sec-known",
+                                  max_posts=1, max_images=1, download=False)
+    result = _MODULE._fetch_creator(Client(), request)
+    assert seen == {"requested": "放学小野猪", "nickname": True, "known_sec_uid": "sec-known"}
+    assert result["identity"]["canonical_id"] == "sec-known"
+
+
+def test_browser_fallback_opens_the_settled_account_instead_of_repeating_the_nickname_search(monkeypatch):
+    """The native timeline is the endpoint Douyin blocks with 403; once the
+    account is known, the browser only needs the profile page, not the
+    user-search page that headless mode cannot pass."""
+    import asyncio
+
+    from social_image_mcp.models import CreatorFetchRequest, CreatorIdentity, Platform
+
+    def fake_identity(client, requested, nickname=False, known_sec_uid=None):
+        return CreatorIdentity(platform=Platform.DOUYIN, requested_id=requested, canonical_id="sec-known",
+                               profile_url="https://www.douyin.com/user/sec-known",
+                               source="test", matched_by="known_account")
+
+    class Client:
+        def get_user_posts(self, sec_uid, max_cursor, count):
+            raise RuntimeError("HTTP 403: https://www.douyin.com/aweme/v1/web/aweme/post/")
+
+    seen = {}
+
+    async def fake_browser(request, account=None):
+        seen.update(request.model_dump())
+        return {"items": [{"id": "post:1"}], "warnings": []}
+
+    # _sync_fetch installs the loop the fallback runs on; the test has none.
+    loop = asyncio.new_event_loop()
+    monkeypatch.setattr(asyncio, "get_event_loop", lambda: loop)
+    monkeypatch.setenv("DOUYIN_BROWSER_FALLBACK", "auto")
+    monkeypatch.setattr(_MODULE, "douyin_identity", fake_identity)
+    monkeypatch.setattr(_MODULE, "_fetch_creator_via_browser", fake_browser)
+    request = CreatorFetchRequest(platform="douyin", creator_name="放学小野猪", known_creator_id="sec-known",
+                                  max_posts=1, max_images=1, download=False)
+    try:
+        result = _MODULE._fetch_creator_with_fallback(Client(), request)
+    finally:
+        loop.close()
+    assert result["items"] == [{"id": "post:1"}]
+    assert seen["profile_url"] == "https://www.douyin.com/user/sec-known"
+    assert seen["creator_name"] is None and seen["creator_id"] is None
+
+
+def test_browser_fallback_keeps_the_nickname_request_when_no_account_was_settled(monkeypatch):
+    import asyncio
+
+    from social_image_mcp.models import CreatorFetchRequest
+
+    def unresolved(client, requested, nickname=False, known_sec_uid=None):
+        raise ValueError("creator_identity_unresolved: exact nickname matched 0 users")
+
+    seen = {}
+
+    async def fake_browser(request, account=None):
+        seen.update(request.model_dump())
+        return {"items": []}
+
+    loop = asyncio.new_event_loop()
+    monkeypatch.setattr(asyncio, "get_event_loop", lambda: loop)
+    monkeypatch.setenv("DOUYIN_BROWSER_FALLBACK", "auto")
+    monkeypatch.setattr(_MODULE, "douyin_identity", unresolved)
+    monkeypatch.setattr(_MODULE, "_fetch_creator_via_browser", fake_browser)
+    request = CreatorFetchRequest(platform="douyin", creator_name="放学小野猪", max_posts=1, max_images=1, download=False)
+    try:
+        _MODULE._fetch_creator_with_fallback(object(), request)
+    finally:
+        loop.close()
+    assert seen["creator_name"] == "放学小野猪"
+    assert seen["profile_url"] is None
+
+
+def test_browser_launch_falls_back_to_an_installed_channel():
+    """MCP and CLI launches get no channel from start_app.ps1, and a fresh
+    install has no bundled Chromium: use the system Edge/Chrome then."""
+    import asyncio
+    from types import SimpleNamespace
+
+    attempts = []
+
+    class Chromium:
+        async def launch(self, **options):
+            attempts.append(options)
+            if "channel" not in options:
+                raise RuntimeError("BrowserType.launch: Executable doesn't exist at C:\\cache\\chromium_headless_shell-1243\\chrome-headless-shell.exe")
+            return "browser"
+
+    playwright = SimpleNamespace(chromium=Chromium())
+    assert asyncio.run(_MODULE._launch_browser(playwright, {"headless": True})) == "browser"
+    assert attempts == [{"headless": True}, {"headless": True, "channel": "msedge"}]
+
+    attempts.clear()
+    assert asyncio.run(_MODULE._launch_browser(playwright, {"headless": True, "channel": "chrome"})) == "browser"
+    assert attempts == [{"headless": True, "channel": "chrome"}]
+
+
+def test_browser_launch_reports_other_failures_without_trying_another_browser():
+    import asyncio
+    from types import SimpleNamespace
+
+    import pytest
+
+    class Chromium:
+        async def launch(self, **options):
+            raise RuntimeError("BrowserType.launch: Target page, context or browser has been closed")
+
+    with pytest.raises(RuntimeError, match="Target page"):
+        asyncio.run(_MODULE._launch_browser(SimpleNamespace(chromium=Chromium()), {"headless": True}))
+
+
 def test_browser_response_helpers_extract_profile_and_endpoint():
     profile = {"user": {"sec_uid": "sec-1", "nickname": "放学小野猪", "unique_id": "Gracebb0722"}}
     assert _browser_endpoint("https://www.douyin.com/aweme/v1/web/user/profile/other/?sec_user_id=sec-1") == "profile"

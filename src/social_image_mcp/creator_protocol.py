@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -9,6 +10,10 @@ from urllib.parse import unquote, urlparse
 
 from .bridge_utils import normalize_native_record
 from .models import CreatorIdentity, Platform
+
+_USER_SEARCH_PAGE_SIZE = 20
+_USER_SEARCH_PAGES = 3
+_USER_SEARCH_PAGE_SLEEP = 0.3
 
 
 def creator_target(platform: str, value: str) -> str:
@@ -119,7 +124,7 @@ def creator_items(platform: str, record: dict[str, Any], identity: CreatorIdenti
     return items
 
 
-def douyin_identity(client: Any, requested: str, nickname: bool = False) -> CreatorIdentity:
+def douyin_identity(client: Any, requested: str, nickname: bool = False, known_sec_uid: str | None = None) -> CreatorIdentity:
     if nickname:
         target = requested.strip()
         if not target or len(target) > 200 or target.startswith(("http://", "https://")):
@@ -129,22 +134,58 @@ def douyin_identity(client: Any, requested: str, nickname: bool = False) -> Crea
     matched_by = "sec_uid"
     sec_uid = target
     if not target.startswith("MS4w"):
+        if nickname and known_sec_uid:
+            # The account this folder already holds under the same name is the
+            # one the user means. Confirming it costs one profile request and
+            # no search: Douyin's user search is the endpoint that degrades
+            # first under risk control, dropping the exact match altogether.
+            profile = None
+            try:
+                profile = client.get_user_profile(known_sec_uid)
+            except Exception:
+                pass
+            if isinstance(profile, dict) and str(profile.get("sec_uid") or "") == known_sec_uid and any(
+                str(profile.get(key) or "") == target for key in ("nickname", "nick_name", "display_name")
+            ):
+                return CreatorIdentity(
+                    platform=Platform.DOUYIN, requested_id=requested, canonical_id=known_sec_uid,
+                    name=str(profile.get("nickname") or ""),
+                    profile_url=f"https://www.douyin.com/user/{known_sec_uid}",
+                    source="dy-cli", matched_by="known_account",
+                )
         payload = client.search_users(target, count=20)
-        rows = list(payload.get("user_list") or [])
-        for row in payload.get("data") or []:
-            if isinstance(row, dict):
-                rows.extend(row.get("user_list") or [])
         matches: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            user = row.get("user_info") or row
-            keys = ("nickname", "nick_name", "display_name") if nickname else ("unique_id", "short_id", "uid")
-            if any(str(user.get(key) or "") == target for key in keys) and user.get("sec_uid"):
-                # Dict insertion order preserves Douyin's relevance ranking
-                # while collapsing duplicate representations of one account.
-                matches.setdefault(str(user["sec_uid"]), user)
+        offset = 0
+        challenged = False
+        while True:
+            nil = payload.get("search_nil_info")
+            challenged = challenged or (isinstance(nil, dict) and nil.get("search_nil_type") == "verify_check")
+            rows = list(payload.get("user_list") or [])
+            for row in payload.get("data") or []:
+                if isinstance(row, dict):
+                    rows.extend(row.get("user_list") or [])
+            for row in rows:
+                user = row.get("user_info") or row
+                keys = ("nickname", "nick_name", "display_name") if nickname else ("unique_id", "short_id", "uid")
+                if any(str(user.get(key) or "") == target for key in keys) and user.get("sec_uid"):
+                    # Dict insertion order preserves Douyin's relevance ranking
+                    # while collapsing duplicate representations of one account.
+                    matches.setdefault(str(user["sec_uid"]), user)
+            # The exact account is not always on the first page: Douyin ranks
+            # fuzzy matches by popularity. Page on, a little, until it appears.
+            if matches or challenged or not payload.get("has_more") or offset + _USER_SEARCH_PAGE_SIZE >= _USER_SEARCH_PAGE_SIZE * _USER_SEARCH_PAGES:
+                break
+            offset += _USER_SEARCH_PAGE_SIZE
+            time.sleep(_USER_SEARCH_PAGE_SLEEP)
+            payload = client.search_users(target, count=20, offset=offset)
         if not matches:
             target_kind = "nickname" if nickname else "account ID"
-            raise ValueError(f"creator_identity_unresolved: exact {target_kind} matched 0 users")
+            detail = f"exact {target_kind} matched 0 users"
+            if offset:
+                detail += f" in {offset // _USER_SEARCH_PAGE_SIZE + 1} pages"
+            if challenged:
+                detail += " (verify_check)"
+            raise ValueError(f"creator_identity_unresolved: {detail}")
         profile = None
         profile_error: Exception | None = None
         for candidate_uid in matches:
