@@ -18,6 +18,9 @@
 .media-settings:disabled .hint{color:#94a3b8}
 input:disabled{background:#f1f5f9;color:#94a3b8;cursor:not-allowed;border-color:#e2e8f0}
 .search-scope{display:grid;grid-template-columns:minmax(200px,1fr) 2fr;align-items:center;gap:24px;margin-top:16px}
+#extension_help summary{cursor:pointer;color:#1e40af}
+#extension_help p{margin:8px 0;line-height:1.7}
+#web_login_row code{word-break:break-all;user-select:all}
 .settings-summary{background:#eff6ff;color:#1e40af;border-radius:8px;padding:12px 14px;font-size:14px;line-height:1.6}
 .status{white-space:normal;background:#f8fafc;color:#1f2937;border:1px solid #dbe3ee;max-height:420px;padding:4px 14px}
 .status.task-active{border-color:#60a5fa;box-shadow:inset 3px 0 0 #2563eb}
@@ -123,7 +126,14 @@ button:disabled{opacity:.6;cursor:wait}
   <button type="button" id="web_login">登录当前站点</button>
   <button type="button" id="web_sync">从我的浏览器同步</button>
   <p class="hint" id="web_login_status"></p>
-  <p class="hint">“从我的浏览器同步”会读取本机 Edge/Chrome 里该站点的已登录 Cookie（同步时请先完全关闭该浏览器），适合你已在自己浏览器登录过的站点。</p>
+  <p class="hint">“从我的浏览器同步”会读取本机 Edge/Chrome 里该站点的已登录 Cookie，适合你已在自己浏览器登录过的站点。浏览器开着时，由配套扩展把登录状态送过来。</p>
+  <details class="hint" id="extension_help">
+    <summary>浏览器开着时如何同步（扩展只需安装一次）</summary>
+    <p>1. 在 Edge 地址栏打开 <code>edge://extensions</code>（Chrome 为 <code>chrome://extensions</code>），打开右上角“开发人员模式”。<br>
+    2. 点击“加载解压缩的扩展”，选择这个文件夹：<code id="extension_path">…</code><br>
+    3. 工具栏上没有“采集器登录同步”图标时，点右上角“扩展”（拼图）按钮，把它固定到工具栏。<br>
+    以后：在采集器点“从我的浏览器同步”，再在浏览器里点该扩展 → “同步到采集器”，这里会自动显示结果。首次同步某个站点时，浏览器会询问是否允许读取该站点的数据，点“允许”。</p>
+  </details>
 </div>
 <section class="download-settings" aria-label="下载设置">
 <div class="media-choice">

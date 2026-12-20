@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "采集器登录同步",
+  "description": "把当前网站在浏览器里的登录状态交给本机的“社交媒体图片采集器”。只在你点击时读取该站点的 Cookie，不保存、不外传。",
+  "version": "1.0.0",
+  "minimum_chrome_version": "110",
+  "permissions": ["cookies", "activeTab", "storage"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": {"service_worker": "service_worker.js"},
+  "action": {
+    "default_title": "同步当前站点的登录状态到采集器",
+    "default_popup": "popup.html"
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  }
+}

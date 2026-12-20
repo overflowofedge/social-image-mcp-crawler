@@ -22,6 +22,13 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
+# The bundled browser extension (see extension/README.md): the only way to
+# reach a site session while the browser stays open.
+EXTENSION_DIR = ROOT / "extension"
+# Sent by the extension on its own requests: the service worker's carry no
+# origin of their own, unlike the popup's.
+EXTENSION_HEADER = "X-Collector-Extension"
+MAX_IMPORT_COOKIES = 500
 
 
 def web_session_path(root: Path, url: str) -> Path | None:
@@ -159,14 +166,10 @@ def sync_browser_cookies(root: Path, url: str) -> dict:
                     "sameSite": {"1": "Lax", "2": "Strict"}.get(str(samesite), "Lax"),
                 })
         if cookies:
-            session.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"cookies": cookies, "origins": []}
-            temporary_state = session.with_suffix(session.suffix + ".tmp")
-            temporary_state.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            os.replace(temporary_state, session)
+            _write_session(session, cookies)
             return {"ok": True, "state": "saved",
                     "message": f"已从 {browser_name} 导入 {len(cookies)} 条站点 Cookie。可直接重新运行采集。",
-                    "session_available": True, "domain": session.stem}
+                    "session_available": True, "domain": session.stem, "count": len(cookies)}
         # Report each outcome as what it is: a database that could not be
         # opened says nothing about whether the site is in it.
         if held:
@@ -188,10 +191,14 @@ def sync_browser_cookies(root: Path, url: str) -> dict:
     detail = "；".join(dict.fromkeys(errors)) or "未找到可读取的浏览器 Cookie 数据库。"
     advice = "请改用“登录当前站点”在窗口内登录一次"
     if locked:
-        advice += "，或完全关闭浏览器后重试"
+        advice = ("请到浏览器里点“采集器登录同步”扩展完成同步（浏览器开着即可，安装方法见应用页面）；"
+                  "或改用“登录当前站点”在窗口内登录一次，或完全关闭浏览器后重试")
     return {"ok": False, "state": "failed",
             "message": f"未能从本机浏览器导入 {host} 的登录状态：{detail}。{advice}。",
-            "session_available": False, "domain": host}
+            "session_available": False, "domain": host,
+            # The profile cannot be read while the browser runs: its extension
+            # hands the same session over instead.
+            "extension_needed": locked}
 
 
 def _cookie_is_sent_to(host_key: str, url_host: str) -> bool:
@@ -203,6 +210,74 @@ def _cookie_is_sent_to(host_key: str, url_host: str) -> bool:
     """
     domain = host_key.lstrip(".")
     return bool(domain) and (url_host == domain or url_host.endswith("." + domain))
+
+
+def _write_session(session: Path, cookies: list[dict]) -> None:
+    """Replace the saved site session with these cookies, as one file swap."""
+    session.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"cookies": cookies, "origins": []}
+    temporary = session.with_suffix(session.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, session)
+
+
+def extension_cookies(url: str, cookies: Any) -> list[dict]:
+    """Turn what the browser's cookie API returned for ``url`` into the
+    storage-state cookies Playwright loads.
+
+    The browser has already decided which cookies this page is sent (host
+    cookies and those of the parent domains); anything else in the payload
+    is not this site's and is left out.
+    """
+    if not isinstance(cookies, list):
+        raise ValueError("Cookie 列表格式无效。")
+    if len(cookies) > MAX_IMPORT_COOKIES:
+        raise ValueError(f"Cookie 数量过多（{len(cookies)} 条）。")
+    host = (urlparse(url).hostname or "").lower()
+    saved: list[dict] = []
+    for cookie in cookies:
+        if (not isinstance(cookie, dict) or not isinstance(cookie.get("name"), str) or not cookie["name"]
+                or not isinstance(cookie.get("value"), str) or not isinstance(cookie.get("domain"), str)):
+            raise ValueError("Cookie 条目格式无效。")
+        if not _cookie_is_sent_to(cookie["domain"], host):
+            continue
+        expires = cookie.get("expirationDate")
+        if cookie.get("session") or isinstance(expires, bool) or not isinstance(expires, (int, float)):
+            expires = -1
+        elif expires <= time.time():
+            continue  # gone from the browser already
+        secure = bool(cookie.get("secure"))
+        same_site = str(cookie.get("sameSite") or "").lower()
+        if same_site == "no_restriction" and not secure:
+            same_site = "lax"  # SameSite=None only exists for Secure cookies
+        saved.append({
+            "name": cookie["name"], "value": cookie["value"], "domain": cookie["domain"],
+            "path": str(cookie.get("path") or "/"), "expires": expires,
+            "httpOnly": bool(cookie.get("httpOnly")), "secure": secure,
+            "sameSite": {"strict": "Strict", "no_restriction": "None"}.get(same_site, "Lax"),
+        })
+    return saved
+
+
+def import_extension_cookies(root: Path, url: str, cookies: Any) -> dict:
+    """Save the site session the browser extension read from an open browser."""
+    session = web_session_path(root, url)
+    if session is None:
+        return {"ok": False, "state": "invalid",
+                "message": "站点地址无效，无法保存浏览器同步来的登录状态。"}
+    try:
+        saved = extension_cookies(url, cookies)
+    except ValueError as exc:
+        return {"ok": False, "state": "failed", "message": f"浏览器扩展发来的数据无效：{exc}"}
+    if not saved:
+        host = (urlparse(url).hostname or "").lower()
+        return {"ok": False, "state": "failed",
+                "message": f"浏览器里没有 {host} 的 Cookie；请先在这个浏览器里打开并登录该站点。",
+                "session_available": False, "domain": session.stem}
+    _write_session(session, saved)
+    return {"ok": True, "state": "saved",
+            "message": f"已从浏览器导入 {len(saved)} 条站点 Cookie。可直接重新运行采集。",
+            "session_available": True, "domain": session.stem, "count": len(saved)}
 
 
 def _filetime_to_seconds(value) -> int:
@@ -247,6 +322,18 @@ class WebLoginManager:
         self._lock = threading.RLock()
         self._jobs: dict[str, dict] = {}
         self._cancel: dict[str, threading.Event] = {}
+        # What the browser extension delivered, per session file, and the
+        # sync the page is still waiting for.
+        self._imported: dict[str, dict] = {}
+        self._pending: dict | None = None
+        # The app restarts more often than the browser, which announces
+        # itself only when it starts: the last contact is kept on disk.
+        self.extension_seen_at: float | None = None
+        try:
+            self.extension_seen_at = float(json.loads(
+                (self.root / ".cache" / "extension-seen.json").read_text(encoding="utf-8"))["seen"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
     def status(self, url: str) -> dict:
         session = web_session_path(self.root, url)
@@ -259,9 +346,13 @@ class WebLoginManager:
                 "state": "saved" if session.is_file() else "login_required",
                 "message": "已保存站点登录状态。" if session.is_file() else "这个站点还没有保存登录状态。",
             }
+            imported = self._imported.get(session.stem)
         data["ok"] = True
         data["session_available"] = session.is_file()
         data["domain"] = session.stem
+        data["imported_at"] = imported["at"] if imported else None
+        data["imported_count"] = imported["count"] if imported else None
+        data["extension_seen_at"] = self.extension_seen_at
         return data
 
     def start(self, url: str) -> dict:
@@ -284,7 +375,44 @@ class WebLoginManager:
 
     def sync_browser_cookies(self, url: str) -> dict:
         """Import the site session from the user's own browser profile."""
-        return sync_browser_cookies(Path(self.root), url)
+        result = sync_browser_cookies(Path(self.root), url)
+        session = web_session_path(Path(self.root), url)
+        if session is not None:
+            # Remember what was asked for: when the profile itself cannot be
+            # read, the browser extension picks the request up from here.
+            self._pending = {"url": url, "domain": session.stem, "at": time.time()}
+        return result
+
+    def extension_status(self, mark_seen: bool = False) -> dict:
+        """Answer the browser extension: where it lives and what is awaited.
+
+        Only the extension's own request sets ``mark_seen``; the page asks
+        too (for the folder to load) without counting as the extension.
+        """
+        if mark_seen:
+            self.extension_seen_at = time.time()
+            marker = self.root / ".cache" / "extension-seen.json"
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(json.dumps({"seen": self.extension_seen_at}), encoding="utf-8")
+            except OSError:
+                pass
+        pending = self._pending
+        if pending and time.time() - pending["at"] > 600:
+            pending = self._pending = None  # nobody is waiting that long
+        return {"ok": True, "extension": str(EXTENSION_DIR), "pending": dict(pending) if pending else None,
+                "seen": self.extension_seen_at is not None, "seen_at": self.extension_seen_at}
+
+    def import_browser_cookies(self, url: str, cookies: Any) -> dict:
+        """Save what the browser extension read for ``url`` in the open browser."""
+        result = import_extension_cookies(Path(self.root), url, cookies)
+        if result.get("state") == "saved":
+            with self._lock:
+                self._imported[result["domain"]] = {"at": time.time(), "count": result["count"]}
+                pending = self._pending
+                if pending and pending["domain"] == result["domain"]:
+                    self._pending = None  # delivered; the page can stop waiting
+        return result
 
     def close(self, url: str, only_if_saved: bool = False) -> dict:
         """Ask an active login window to finish saving and close itself.

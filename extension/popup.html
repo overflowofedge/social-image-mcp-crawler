@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>采集器登录同步</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<p class="muted">只在你点击时读取该站点的 Cookie 并交给本机采集器，不保存、不外传。</p>
+<label for="site">要同步的站点</label>
+<input id="site" type="text" spellcheck="false" placeholder="https://www.example.com/">
+<p id="other_tab" class="muted" hidden></p>
+<label for="app">采集器地址</label>
+<input id="app" type="text" spellcheck="false">
+<p id="connection" class="muted">正在连接采集器…</p>
+<button id="sync">同步到采集器</button>
+<p id="status" role="status"></p>
+<script src="sites.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>
