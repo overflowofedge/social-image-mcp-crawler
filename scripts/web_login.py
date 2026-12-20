@@ -47,9 +47,10 @@ def sync_browser_cookies(root: Path, url: str) -> dict:
     the browser's cookie database instead means the app shares the exact
     session the user already has — no second login, no kicking.
 
-    Requires the browser to be fully closed (the cookie database is
-    exclusively locked while it runs); that is by design, because a fresh
-    copy of the live login is exactly what we want.
+    The browser has to be fully closed: it keeps its cookie database opened
+    for its own use only, so not even a read-only copy can be taken while it
+    runs. Cookies sealed with the browser's app-bound key cannot be opened by
+    any other program either; both cases are reported as what they are.
     """
     import base64
     import tempfile
@@ -66,6 +67,7 @@ def sync_browser_cookies(root: Path, url: str) -> dict:
         ("Chrome", Path(local) / "Google/Chrome/User Data"),
     ]
     errors: list[str] = []
+    locked = False
     for browser_name, user_data in sources:
         if not user_data.is_dir():
             errors.append(f"{browser_name} 未安装")
@@ -96,7 +98,6 @@ def sync_browser_cookies(root: Path, url: str) -> dict:
             if blob[:3] in (b"v10", b"v11"):
                 nonce, ciphertext = blob[3:15], blob[15:]
                 try:
-                    from cryptography.hazmat.backends import default_backend
                     decrypted = AESGCM(aes_key).decrypt(nonce, ciphertext, None)
                     return decrypted.decode("utf-8", errors="replace")
                 except Exception:
@@ -107,7 +108,10 @@ def sync_browser_cookies(root: Path, url: str) -> dict:
                 return ""
 
         cookies: list[dict[str, Any]] = []
-        database_found = False
+        readable = False  # a profile database was copied and read
+        held = False      # a profile database is kept open by the browser
+        site_rows = 0     # cookies the browser would send to this site
+        app_bound = 0     # ... of those, sealed with the browser's app-bound key
         profiles = [entry for entry in user_data.iterdir() if entry.is_dir()
                     and (entry.name == "Default" or entry.name.startswith("Profile"))]
         for profile in profiles:
@@ -116,27 +120,36 @@ def sync_browser_cookies(root: Path, url: str) -> dict:
                 database = profile / "Cookies"
             if not database.is_file():
                 continue
-            database_found = True
             temporary = Path(tempfile.gettempdir()) / f"cookie-import-{abs(hash(str(database))) % 100000}.db"
             try:
                 shutil.copyfile(database, temporary)
             except PermissionError:
-                errors.append(f"{browser_name} 正在运行，Cookie 数据库被锁定；请完全退出 {browser_name} 后重试。")
+                held = True
                 continue
             try:
                 db = sqlite3.connect(str(temporary))
-                rows = db.execute(
-                    "SELECT host_key, name, value, encrypted_value, path, expires_utc, "
-                    "is_secure, is_httponly, samesite FROM cookies WHERE host_key LIKE ?",
-                    (f"%{host}%",),
-                ).fetchall()
+                try:
+                    rows = db.execute(
+                        "SELECT host_key, name, value, encrypted_value, path, expires_utc, "
+                        "is_secure, is_httponly, samesite FROM cookies"
+                    ).fetchall()
+                finally:
+                    db.close()
             except sqlite3.Error as exc:
                 errors.append(f"{browser_name} Cookie 数据库读取失败: {exc}")
                 continue
+            finally:
+                # The copy holds every account the user is logged into.
+                temporary.unlink(missing_ok=True)
+            readable = True
             for host_key, name, value, encrypted, path, expires_utc, secure, httponly, samesite in rows:
+                if not _cookie_is_sent_to(str(host_key or ""), host):
+                    continue
+                site_rows += 1
                 if not value:
                     value = decrypt_value(encrypted or b"")
                 if not value:
+                    app_bound += int((encrypted or b"")[:3] == b"v20")
                     continue
                 cookies.append({
                     "name": name, "value": value, "domain": host_key,
@@ -154,13 +167,42 @@ def sync_browser_cookies(root: Path, url: str) -> dict:
             return {"ok": True, "state": "saved",
                     "message": f"已从 {browser_name} 导入 {len(cookies)} 条站点 Cookie。可直接重新运行采集。",
                     "session_available": True, "domain": session.stem}
-        if database_found:
-            errors.append(f"{browser_name} 的 Cookie 数据库中没有 {host} 的记录。")
+        # Report each outcome as what it is: a database that could not be
+        # opened says nothing about whether the site is in it.
+        if held:
+            locked = True
+            errors.append(
+                f"{browser_name} 正在运行，它的 Cookie 数据库不允许其他程序读取。请先关闭全部 {browser_name} 窗口后重试；"
+                f"若仍提示被占用，说明 {browser_name} 还有后台进程（“启动加速”或“关闭后继续运行后台扩展和应用”），"
+                f"可在任务管理器中结束全部 {browser_name} 进程后再试。"
+            )
+        if site_rows and app_bound == site_rows:
+            errors.append(
+                f"{browser_name} 为该站点的 {site_rows} 条 Cookie 使用了“应用绑定加密”，"
+                "这是浏览器有意设置的保护，浏览器之外的程序无法解密。"
+            )
+        elif site_rows:
+            errors.append(f"{browser_name} 中该站点的 {site_rows} 条 Cookie 未能解密。")
+        elif readable:
+            errors.append(f"{browser_name} 的 Cookie 数据库中没有 {host} 的记录；请先在本机 {browser_name} 里登录该站点。")
     detail = "；".join(dict.fromkeys(errors)) or "未找到可读取的浏览器 Cookie 数据库。"
+    advice = "请改用“登录当前站点”在窗口内登录一次"
+    if locked:
+        advice += "，或完全关闭浏览器后重试"
     return {"ok": False, "state": "failed",
-            "message": f"未能从本机浏览器导入 {host} 的登录状态：{detail}"
-                       "。请改用“登录当前站点”在窗口内登录一次，或确认已在本机浏览器登录该站点并完全关闭浏览器后重试。",
+            "message": f"未能从本机浏览器导入 {host} 的登录状态：{detail}。{advice}。",
             "session_available": False, "domain": host}
+
+
+def _cookie_is_sent_to(host_key: str, url_host: str) -> bool:
+    """Whether a browser sends this cookie to a page at ``url_host``.
+
+    Login cookies are usually set on the registrable domain (``.site.cc``)
+    while the address bar shows ``www.site.cc``; looking for the full host
+    alone drops exactly those and keeps the sibling subdomains.
+    """
+    domain = host_key.lstrip(".")
+    return bool(domain) and (url_host == domain or url_host.endswith("." + domain))
 
 
 def _filetime_to_seconds(value) -> int:
