@@ -86,12 +86,29 @@ if (webLoginButton) webLoginButton.addEventListener("click", async () => {
 queryInput.addEventListener("input", syncWebLoginRow);
 syncWebLoginRow();
 
+// Where the bundled browser extension lives, for the one-time install; and
+// whether it has been heard from, for the message shown while waiting.
+async function extensionState() {
+  try {
+    return await (await fetch("/api/extension")).json();
+  } catch (error) {
+    return null;
+  }
+}
+
+extensionState().then(state => {
+  if (state && $("extension_path")) $("extension_path").textContent = state.extension;
+});
+
+let webSyncPoll = null;
 if ($("web_sync")) $("web_sync").addEventListener("click", async () => {
   const url = queryInput.value.trim();
   const button = $("web_sync");
   const statusLine = $("web_login_status");
   button.disabled = true;
-  if (statusLine) statusLine.textContent = "正在从本机浏览器读取该站点的登录 Cookie…（若浏览器正在运行请先完全退出它）";
+  if (webSyncPoll) { clearInterval(webSyncPoll); webSyncPoll = null; }
+  if (statusLine) statusLine.textContent = "正在从本机浏览器读取该站点的登录 Cookie…";
+  const askedAt = Date.now() / 1000;
   try {
     const response = await fetch("/api/web-login/sync", {
       method: "POST", headers: {"Content-Type": "application/json"},
@@ -104,6 +121,26 @@ if ($("web_sync")) $("web_sync").addEventListener("click", async () => {
         statusLine.textContent = "已同步浏览器登录状态。重新运行采集即可获取登录后的内容。";
       }
     }
+    if (!data.extension_needed || !statusLine) return;
+    // The browser is open and keeps its cookie file to itself; its extension
+    // hands the session over instead. Keep polling so the result shows up
+    // here without the user coming back to click anything.
+    const state = await extensionState();
+    statusLine.textContent = "浏览器正在运行，直接读取它的 Cookie 被占用：请在浏览器里点“采集器登录同步”扩展 → “同步到采集器”，这里会自动显示结果。"
+      + (state && state.seen ? "" : "（还没检测到扩展：先按下方说明安装一次。）");
+    webSyncPoll = setInterval(async () => {
+      if (Date.now() / 1000 - askedAt > 300) { clearInterval(webSyncPoll); webSyncPoll = null; }
+      try {
+        const statusResponse = await fetch(`/api/web-login?url=${encodeURIComponent(url)}`);
+        const statusData = await statusResponse.json();
+        if (statusData.imported_at && statusData.imported_at >= askedAt) {
+          clearInterval(webSyncPoll); webSyncPoll = null;
+          if (statusLine) {
+            statusLine.textContent = `已从浏览器导入 ${statusData.imported_count} 条站点 Cookie。重新运行采集即可获取登录后的内容。`;
+          }
+        }
+      } catch (error) { /* transient poll errors keep polling */ }
+    }, 2000);
   } catch (error) {
     if (statusLine) statusLine.textContent = `同步失败：${error.message || error}`;
   } finally {

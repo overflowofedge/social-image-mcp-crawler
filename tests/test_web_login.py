@@ -165,3 +165,69 @@ def test_browser_sync_leaves_no_copy_of_the_cookie_database_behind(monkeypatch, 
     sync_browser_cookies(tmp_path, "https://other.test/")
 
     assert list(tmp_path.glob("cookie-import-*.db")) == []
+
+
+def test_extension_import_saves_the_site_cookies_as_a_storage_state(tmp_path):
+    """The browser extension reports what the browser's cookie API returns for
+    one site; it becomes the same storage state the login window saves."""
+    result = web_login.import_extension_cookies(tmp_path, "http://app.localhost:8080/gallery", [
+        {"name": "sid", "value": "secret-sid", "domain": "app.localhost", "path": "/", "hostOnly": True,
+         "secure": False, "httpOnly": True, "sameSite": "lax", "session": True, "storeId": "0"},
+        {"name": "auth", "value": "secret-auth", "domain": "localhost", "path": "/", "secure": True,
+         "httpOnly": True, "sameSite": "no_restriction", "expirationDate": 4102444800.5},
+        {"name": "old", "value": "expired-long-ago", "domain": "app.localhost", "path": "/", "secure": False,
+         "httpOnly": False, "sameSite": "unspecified", "expirationDate": 1.0},
+        {"name": "stray", "value": "not-for-this-page", "domain": "notsite.localhost", "path": "/"},
+    ])
+
+    assert result["ok"] is True and result["state"] == "saved" and result["count"] == 2
+    assert "导入 2 条站点 Cookie" in result["message"]
+    saved = json.loads((tmp_path / ".cache" / "web-sessions" / "app.localhost_8080.json").read_text(encoding="utf-8"))
+    assert saved == {"cookies": [
+        {"name": "sid", "value": "secret-sid", "domain": "app.localhost", "path": "/", "expires": -1,
+         "httpOnly": True, "secure": False, "sameSite": "Lax"},
+        {"name": "auth", "value": "secret-auth", "domain": "localhost", "path": "/", "expires": 4102444800.5,
+         "httpOnly": True, "secure": True, "sameSite": "None"},
+    ], "origins": []}
+
+
+def test_extension_import_refuses_what_it_cannot_store(tmp_path):
+    assert web_login.import_extension_cookies(tmp_path, "not-a-url", [{"name": "auth"}])["state"] == "invalid"
+    for broken in ({"name": "auth"}, [{"value": "no-name", "domain": "www.site.test", "path": "/"}]):
+        result = web_login.import_extension_cookies(tmp_path, "https://www.site.test/", broken)
+        assert result["ok"] is False and "格式" in result["message"]
+    too_many = web_login.import_extension_cookies(
+        tmp_path, "https://www.site.test/",
+        [{"name": f"c{i}", "value": "x", "domain": "www.site.test", "path": "/"}
+         for i in range(web_login.MAX_IMPORT_COOKIES + 1)])
+    assert too_many["ok"] is False and "过多" in too_many["message"]
+    foreign = web_login.import_extension_cookies(tmp_path, "https://www.site.test/", [
+        {"name": "auth", "value": "x", "domain": "other.test", "path": "/"}])
+    assert foreign["ok"] is False and "没有" in foreign["message"]
+    assert not (tmp_path / ".cache" / "web-sessions").exists()
+
+
+def test_page_sees_when_the_extension_has_delivered_the_sync_it_asked_for(monkeypatch, tmp_path):
+    monkeypatch.setattr(web_login, "sync_browser_cookies", lambda root, url: {
+        "ok": False, "state": "failed", "message": "Edge 正在运行", "extension_needed": True})
+    manager = WebLoginManager(root=tmp_path)
+    assert manager.extension_status()["pending"] is None
+
+    assert manager.sync_browser_cookies("https://www.site.test/gallery")["extension_needed"] is True
+    # The extension asks what is being waited for; its asking is what tells
+    # the page that it is installed.
+    answer = manager.extension_status(mark_seen=True)
+    assert answer["extension"] == str(web_login.EXTENSION_DIR)
+    assert answer["pending"]["url"] == "https://www.site.test/gallery"
+    shown = manager.status("https://www.site.test/another-page")
+    assert shown["extension_seen_at"] is not None and shown["imported_at"] is None
+    # The app restarts more often than the browser, which announces itself
+    # only when it starts.
+    assert WebLoginManager(root=tmp_path).extension_seen_at == pytest.approx(answer["seen_at"])
+
+    manager.import_browser_cookies("https://www.site.test/", [
+        {"name": "auth", "value": "secret", "domain": ".site.test", "path": "/",
+         "secure": True, "httpOnly": True, "sameSite": "lax", "session": True}])
+    shown = manager.status("https://www.site.test/another-page")
+    assert shown["imported_count"] == 1 and shown["imported_at"] is not None and shown["state"] == "saved"
+    assert manager.extension_status()["pending"] is None  # answered; nothing is waited for

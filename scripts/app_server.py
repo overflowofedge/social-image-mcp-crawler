@@ -28,11 +28,14 @@ from social_image_mcp.models import Platform
 from social_image_mcp.progress import progress_context
 from social_image_mcp.server import search_images, service
 from scripts.account_login import LoginManager
-from scripts.web_login import WebLoginManager, web_session_path
+from scripts.web_login import EXTENSION_HEADER, WebLoginManager, web_session_path
 
 HTML = (ROOT / "scripts" / "app.html").read_text(encoding="utf-8")
 APP_ID = "social-image-mcp-desktop"
 PREFLIGHT_REPORT = ROOT / ".cache" / "preflight-latest.json"
+# Origin of the bundled browser extension's pages. It is the one caller from
+# outside this page that may hand a site session over.
+EXTENSION_ORIGIN = "chrome-extension://"
 
 
 class TaskRegistry:
@@ -821,6 +824,12 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(parsed.query)
             web_url = str((query.get("url") or [""])[0])
             self._send(200, self.web_logins.status(web_url))
+        elif parsed.path == "/api/extension":
+            # Only the extension's own request counts as "it is installed";
+            # the page asks too, to show where the folder lives.
+            from_extension = ((self.headers.get("Origin") or "").startswith(EXTENSION_ORIGIN)
+                              or self.headers.get(EXTENSION_HEADER) == "1")
+            self._send(200, self.web_logins.extension_status(mark_seen=from_extension))
         elif parsed.path.startswith("/api/tasks/"):
             task_id = parsed.path.removeprefix("/api/tasks/").strip("/")
             task = self.tasks.get(task_id)
@@ -839,7 +848,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path not in {"/api/search", "/api/login", "/api/login/cancel", "/api/web-login", "/api/web-login/sync"}:
+        if path not in {"/api/search", "/api/login", "/api/login/cancel", "/api/web-login",
+                        "/api/web-login/sync", "/api/web-login/import"}:
             self._send(404, {"error": "not found"}); return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -851,8 +861,11 @@ class Handler(BaseHTTPRequestHandler):
             raw_body = self.rfile.read(length)
             if path.startswith("/api/login") or path.startswith("/api/web-login"):
                 origin = self.headers.get("Origin")
-                if origin and (urlparse(origin).scheme != "http" or
-                               urlparse(origin).netloc != self.headers.get("Host")):
+                # A plain web page cannot pass as the extension: browsers do
+                # not let a page choose its own origin.
+                from_extension = path == "/api/web-login/import" and (origin or "").startswith(EXTENSION_ORIGIN)
+                if origin and not from_extension and (urlparse(origin).scheme != "http" or
+                                                       urlparse(origin).netloc != self.headers.get("Host")):
                     self._send(403, {"error": {"message": "请从本机应用页面操作登录。"}})
                     return
                 if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
@@ -867,6 +880,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict) or not str(body.get("url") or "").strip():
                     raise ValueError("同步浏览器登录状态需要先在输入框填写完整 http(s) 网址。")
                 self._send(200, self.web_logins.sync_browser_cookies(str(body["url"]).strip()))
+                return
+            if path == "/api/web-login/import":
+                if not isinstance(body, dict) or not str(body.get("url") or "").strip():
+                    raise ValueError("同步浏览器登录状态需要站点网址。")
+                self._send(200, self.web_logins.import_browser_cookies(
+                    str(body["url"]).strip(), body.get("cookies")))
                 return
             if path.startswith("/api/login"):
                 if not isinstance(body, dict) or not isinstance(body.get("force", False), bool):

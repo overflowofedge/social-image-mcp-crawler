@@ -8,6 +8,7 @@ import threading
 import time
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+from urllib.parse import quote
 
 import pytest
 
@@ -490,6 +491,65 @@ def test_login_http_is_async_deduplicated_and_can_be_cancelled(monkeypatch, tmp_
         post("/api/login/cancel", {"platform": platform})
     manager.close()
     assert manager.status(platform)["state"] == "cancelled"
+
+
+def test_extension_delivers_the_site_session_while_the_browser_stays_open(monkeypatch, tmp_path):
+    """With the browser open its cookie file stays locked; the bundled
+    extension reads the site's cookies through the browser's own API and hands
+    them to this endpoint. Pages on the web must not be able to."""
+    from scripts import web_login
+    monkeypatch.setattr(web_login, "sync_browser_cookies", lambda root, url: {
+        "ok": False, "state": "failed", "message": "Edge 正在运行，它的 Cookie 数据库不允许其他程序读取。",
+        "extension_needed": True, "domain": "www.site.test"})
+    monkeypatch.setattr(_MODULE.Handler, "web_logins", _MODULE.WebLoginManager(tmp_path))
+    url = "https://www.site.test/gallery"
+    cookies = [{"name": "auth", "value": "secret", "domain": ".site.test", "path": "/",
+                "secure": True, "httpOnly": True, "sameSite": "lax", "session": True}]
+    extension_origin = "chrome-extension://" + "abcdefghijklmnopabcdefghijklmnop"
+    with running_server(_MODULE.Handler) as server:
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        def post(path, data, origin=None, content_type="application/json"):
+            headers = {"Content-Type": content_type}
+            if origin:
+                headers["Origin"] = origin
+            request = Request(base + path, data=json.dumps(data).encode(), headers=headers, method="POST")
+            try:
+                with urlopen(request, timeout=2) as response:
+                    return response.status, json.loads(response.read())
+            except HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        def get(path, **headers):
+            with urlopen(Request(base + path, headers=headers), timeout=2) as response:
+                return json.loads(response.read())
+
+        _, waiting = post("/api/web-login/sync", {"url": url}, base)
+        assert waiting["extension_needed"] is True
+        # The page asking for the folder is not the extension; the service
+        # worker's request carries a header instead of an origin of its own.
+        assert get("/api/extension")["seen"] is False
+        assert get("/api/extension", **{"X-Collector-Extension": "1"})["seen"] is True
+        # The extension asks what the page is waiting for.
+        asked = get("/api/extension", Origin=extension_origin)
+        assert asked["pending"]["url"] == url and asked["extension"] == str(_MODULE.ROOT / "extension")
+        shown = get(f"/api/web-login?url={quote(url, safe='')}")
+        assert shown["extension_seen_at"] is not None and shown["imported_at"] is None
+
+        # A web page cannot hand cookies over, whatever origin it claims, and
+        # a plain form post never carries JSON.
+        assert post("/api/web-login/import", {"url": url, "cookies": cookies}, "https://untrusted.test")[0] == 403
+        assert post("/api/web-login/import", {"url": url, "cookies": cookies}, extension_origin, "text/plain")[0] == 400
+        assert post("/api/web-login/import", {"url": "not-a-url", "cookies": cookies}, extension_origin)[1]["state"] == "invalid"
+        status, delivered = post("/api/web-login/import", {"url": url, "cookies": cookies}, extension_origin)
+        assert status == 200 and delivered["state"] == "saved" and delivered["count"] == 1
+        saved = json.loads((tmp_path / ".cache" / "web-sessions" / "www.site.test.json").read_text(encoding="utf-8"))
+        assert saved["cookies"][0]["value"] == "secret" and saved["cookies"][0]["expires"] == -1
+        # The page keeps polling the status while the user clicks the extension.
+        shown = get(f"/api/web-login?url={quote(url, safe='')}")
+        assert shown["imported_at"] is not None and shown["imported_count"] == 1 and shown["state"] == "saved"
+        assert get("/api/extension", Origin=extension_origin)["pending"] is None
+        assert get("/api/extension")["seen"] is True
 
 
 def test_expand_post_budget_links_media_target_to_post_scope():
