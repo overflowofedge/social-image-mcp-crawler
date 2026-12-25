@@ -214,12 +214,25 @@ class StorageAgent:
 
         heading, media_label = self._media_heading(list(merged.values()))
         identity_label = self._identity_label(platform_name)
+        notes = [
+            f"只录入确认下载完成的{media_label}（一行一个文件名）；按文件名中的{identity_label}核验。",
+            "本表是「已下载」的唯一权威依据：本地文件可能已备份到别处，缺失不代表未下载。",
+        ]
+        # A work with several files gets one row per file, named ..._02,
+        # ..._03; without a word about it those rows read as a second download.
+        for value in merged.values():
+            try:
+                numbered = int(value.get("media_index") or 0) >= 2
+            except (TypeError, ValueError):
+                continue
+            if numbered:
+                notes.append("同一作品有多个文件时每个文件各占一行，文件名末尾的 _02、_03 是同一作品的第 2、3 个文件，不是重复下载。")
+                break
         body = "\n".join(
             [
                 f"# {heading}",
                 "",
-                f"只录入确认下载完成的{media_label}（一行一个文件名）；按文件名中的{identity_label}核验。",
-                "本表是「已下载」的唯一权威依据：本地文件可能已备份到别处，缺失不代表未下载。",
+                *notes,
                 "",
                 *rows,
                 "",
