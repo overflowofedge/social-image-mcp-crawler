@@ -40,6 +40,30 @@ def test_storage_agent_writes_account_markdown_from_download_records(tmp_path):
     assert "- 2026-10-03 A \\| title post.jpg" in text
     assert "A \\| title" in text
     assert "| Published |" not in text
+    assert "不是重复下载" not in text  # nothing numbered in this list
+
+
+def test_index_says_a_numbered_file_is_the_works_next_one_not_a_second_download(tmp_path):
+    """A Douyin photo post holds several pictures; each is saved under the
+    work's name with ..._02, ..._03. Listed one per line they look exactly
+    like the same file downloaded twice unless the list says otherwise."""
+    storage = StorageAgent(tmp_path / "downloads")
+    account_dir = storage.account_dir(Platform.DOUYIN, identity={"name": "示例账号"})
+    records = []
+    for index in (1, 2):
+        media_path = account_dir / "images" / f"20261001_work{'_02' if index == 2 else ''}.jpg"
+        media_path.parent.mkdir(parents=True, exist_ok=True)
+        media_path.write_bytes(b"image")
+        records.append({
+            "candidate_id": f"work:{index}", "platform": "douyin", "media_type": "image",
+            "path": str(media_path), "post_id": "work", "media_index": index,
+            "title": "作品", "published_at": "2026-10-01T12:00:00+08:00", "status": "downloaded",
+        })
+    text = storage.write_index(account_dir, Platform.DOUYIN, records=records).read_text(encoding="utf-8")
+    assert "- 2026-10-01 作品 20261001_work.jpg" in text
+    assert "- 2026-10-01 作品 20261001_work_02.jpg" in text
+    assert "_02、_03 是同一作品的第 2、3 个文件，不是重复下载" in text
+    assert text.index("不是重复下载") < text.index("- 2026-10-01")  # said before the rows
 
 
 def test_storage_agent_writes_readable_mixed_media_list(tmp_path):
