@@ -110,7 +110,11 @@ syncButton.addEventListener("click", async () => {
     const data = await response.json();
     show(data.message || (response.ok ? "同步完成。" : "同步失败。"), !response.ok || data.ok === false);
   } catch (error) {
-    show(`同步失败：${error.message || error}。请确认采集器已打开。`, true);
+    // fetch() reports a refused connection as a TypeError; anything else is
+    // the browser's own word about the request and is shown as it is.
+    show(error instanceof TypeError
+      ? `同步失败：连不上采集器（${app.origin}）。请确认采集器已打开。`
+      : `同步失败：${error.message || error}`, true);
   } finally {
     syncButton.disabled = false;
   }
