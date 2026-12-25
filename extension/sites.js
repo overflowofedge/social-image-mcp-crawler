@@ -18,8 +18,14 @@ function registrableDomain(hostname) {
   return (three ? labels.slice(-3) : labels.slice(-2)).join(".") || hostname;
 }
 
-// The patterns carry no port: a cookie's address never does, so a pattern
-// with one would drop every cookie of a site served on another port.
+// What is asked for, in the terms the manifest announced. Both schemes are
+// spelled out: the browser only grants what the manifest said the extension
+// may ask for, and does not count "*://" as covered by its http:// and
+// https:// lines. A cookie's address never carries a port, so neither do
+// these, and its scheme is the cookie's own (a cookie without Secure sits at
+// http:// even on an https site), hence one pair per scheme.
 function permissionOrigins(site) {
-  return [...new Set([site.hostname, registrableDomain(site.hostname)].map(host => `*://${host}/*`))];
+  return ["https", "http"].flatMap(scheme =>
+    [site.hostname, registrableDomain(site.hostname)].map(host => `${scheme}://${host}/*`))
+    .filter((origin, index, all) => all.indexOf(origin) === index);
 }
