@@ -68,6 +68,27 @@ def test_extension_asks_for_the_addresses_login_cookies_live_on():
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="node is needed to run the extension's own logic")
+def test_extension_cookie_destination_is_always_literal_loopback():
+    addresses = {
+        "http://127.0.0.1:8765": "http://127.0.0.1:8765",
+        "http://localhost:9000/": "http://127.0.0.1:9000",
+        "https://127.0.0.1:8765": None,
+        "http://example.invalid:8765": None,
+        "http://127.0.0.1.example.invalid:8765": None,
+        "http://127.0.0.1:8765@somewhere.invalid": None,
+        "http://user@127.0.0.1:8765": None,
+        "http://127.0.0.1:8765/path": None,
+        "http://127.0.0.1:8765/?query=1": None,
+    }
+    script = (EXTENSION / "sites.js").read_text(encoding="utf-8")
+    result = subprocess.run(
+        ["node", "-e", script + "\nconsole.log(JSON.stringify(Object.fromEntries(Object.keys(JSON.parse(process.argv[1]))"
+         ".map(value => [value, collectorUrl(value)?.origin || null]))))", json.dumps(addresses)],
+        capture_output=True, text=True, encoding="utf-8", check=True)
+    assert json.loads(result.stdout) == addresses
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node is needed to run the extension's own logic")
 def test_every_permission_asked_for_is_one_the_manifest_declared():
     """The browser grants only what the manifest announced the extension may
     ask for, and refuses the whole request otherwise. It does not count a
