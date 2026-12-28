@@ -30,7 +30,7 @@ const COLLECTOR_HEADERS = { "X-Collector-Extension": "1" };
 
 async function appAddress() {
   const stored = await chrome.storage.local.get({ app: DEFAULT_APP });
-  const url = webUrl(stored.app) || webUrl(DEFAULT_APP);
+  const url = collectorUrl(stored.app) || collectorUrl(DEFAULT_APP);
   appInput.value = url.href.replace(/\/$/, "");
   return url;
 }
@@ -40,7 +40,7 @@ async function connect(app) {
   // is waiting for so the right site is filled in even when the active tab
   // is another one (or the collector's own page).
   try {
-    const response = await fetch(`${app.origin}/api/extension`, { headers: COLLECTOR_HEADERS });
+    const response = await fetch(`${app.origin}/api/extension`, { headers: COLLECTOR_HEADERS, redirect: "error" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     connectionLine.textContent = "采集器已连接";
     return await response.json();
@@ -77,13 +77,13 @@ async function fillSite(collector, app) {
 
 syncButton.addEventListener("click", async () => {
   const site = webUrl(siteInput.value);
-  const app = webUrl(appInput.value);
+  const app = collectorUrl(appInput.value);
   if (!site) {
     show("请填写要同步的站点网址（以 http:// 或 https:// 开头）。", true);
     return;
   }
   if (!app) {
-    show("采集器地址无效，应形如 http://127.0.0.1:8765。", true);
+    show("采集器必须使用本机 HTTP 地址，应形如 http://127.0.0.1:8765。", true);
     return;
   }
   syncButton.disabled = true;
@@ -104,7 +104,8 @@ syncButton.addEventListener("click", async () => {
     }
     const response = await fetch(`${app.origin}/api/web-login/import`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      redirect: "error",
+      headers: { ...COLLECTOR_HEADERS, "Content-Type": "application/json" },
       body: JSON.stringify({ url: site.href, cookies }),
     });
     const data = await response.json();

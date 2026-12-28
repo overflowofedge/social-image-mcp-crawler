@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import ipaddress
+import re
 import socket
 import sys
 import threading
@@ -35,7 +37,23 @@ APP_ID = "social-image-mcp-desktop"
 PREFLIGHT_REPORT = ROOT / ".cache" / "preflight-latest.json"
 # Origin of the bundled browser extension's pages. It is the one caller from
 # outside this page that may hand a site session over.
-EXTENSION_ORIGIN = "chrome-extension://"
+EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
+LOOPBACK_AUTHORITY = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", re.I)
+MAX_REQUEST_BODY = 64 * 1024
+MAX_ACTIVE_TASKS = 4
+
+
+def _loopback_authority(value: str) -> tuple[str, int] | None:
+    """Recognize only literal local app addresses, never arbitrary DNS names."""
+    match = LOOPBACK_AUTHORITY.fullmatch(value)
+    if not match:
+        return None
+    port = int(match.group(2) or "80")
+    return (match.group(1).lower(), port) if 0 < port <= 65535 else None
+
+
+class TaskLimitError(RuntimeError):
+    pass
 
 
 class TaskRegistry:
@@ -72,6 +90,9 @@ class TaskRegistry:
             **{name: 0 for name in self._COUNTERS},
         }
         with self._lock:
+            active = sum(value["state"] not in {"completed", "failed"} for value in self._tasks.values())
+            if active >= min(MAX_ACTIVE_TASKS, self.limit):
+                raise TaskLimitError(f"同时运行或排队的采集任务最多 {min(MAX_ACTIVE_TASKS, self.limit)} 个，请等待其中一个完成。")
             if len(self._tasks) >= self.limit:
                 finished = sorted(
                     (value for value in self._tasks.values() if value["state"] in {"completed", "failed"}),
@@ -784,6 +805,8 @@ def _login_session_updated(platform: str) -> None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Bound the time spent waiting for an incomplete local HTTP request body.
+    timeout = 15
     runner: _Loop
     tasks: TaskRegistry = TASKS
     logins = LoginManager(ROOT, on_success=_login_session_updated)
@@ -797,6 +820,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
@@ -805,11 +830,59 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "private, max-age=300")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
 
+    def _local_authority(self) -> tuple[str, int] | None:
+        hosts = self.headers.get_all("Host", [])
+        # Checking the Host (not just the TCP peer) prevents DNS rebinding:
+        # a hostile domain resolving to loopback must not acquire API access.
+        if len(hosts) != 1 or not ipaddress.ip_address(self.client_address[0]).is_loopback:
+            return None
+        authority = _loopback_authority(hosts[0])
+        return authority if authority and authority[1] == self.server.server_port else None
+
+    def _is_extension(self, origin: str | None) -> bool:
+        # An unpacked Chrome/Edge extension has an installation-specific ID.
+        # GETs from its service worker may omit Origin but carry this header.
+        # Ordinary cross-origin pages cannot add the header without CORS.
+        return bool(
+            EXTENSION_ORIGIN.fullmatch(origin or "")
+            or (origin is None and self.headers.get_all(EXTENSION_HEADER, []) == ["1"])
+        )
+
+    def _authorize(self, path: str) -> bool:
+        authority = self._local_authority()
+        if authority is None:
+            self._send(403, {"error": {"message": "仅允许通过本机采集器地址访问。"}})
+            return False
+        if not path.startswith("/api/"):
+            return True
+
+        origins = self.headers.get_all("Origin", [])
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if len(origins) <= 1 and len(fetch_sites) <= 1:
+            origin = origins[0] if origins else None
+            # Extension access is limited to its two existing endpoints.
+            if path in {"/api/extension", "/api/web-login/import"} and self._is_extension(origin):
+                return True
+            same_origin = (origin is None or
+                           (origin.startswith("http://") and _loopback_authority(origin[7:]) == authority))
+            same_site = not fetch_sites or fetch_sites[0] in {"same-origin", "none"}
+            # Native loopback clients may omit browser-only headers. A browser
+            # cross-origin write is still blocked by Origin, Fetch Metadata,
+            # the JSON requirement and the absence of CORS.
+            if same_origin and same_site:
+                return True
+
+        self._send(403, {"error": {"message": "请从本机应用页面发起 API 请求。"}})
+        return False
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if not self._authorize(parsed.path):
+            return
         if parsed.path == "/":
             self._send(200, HTML, "text/html; charset=utf-8")
         elif parsed.path == "/app.js":
@@ -827,8 +900,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/extension":
             # Only the extension's own request counts as "it is installed";
             # the page asks too, to show where the folder lives.
-            from_extension = ((self.headers.get("Origin") or "").startswith(EXTENSION_ORIGIN)
-                              or self.headers.get(EXTENSION_HEADER) == "1")
+            from_extension = self._is_extension(self.headers.get("Origin"))
             self._send(200, self.web_logins.extension_status(mark_seen=from_extension))
         elif parsed.path.startswith("/api/tasks/"):
             task_id = parsed.path.removeprefix("/api/tasks/").strip("/")
@@ -852,24 +924,27 @@ class Handler(BaseHTTPRequestHandler):
                         "/api/web-login/sync", "/api/web-login/import"}:
             self._send(404, {"error": "not found"}); return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length < 1 or length > 65536:
+            lengths = self.headers.get_all("Content-Length", [])
+            if (len(lengths) != 1 or self.headers.get_all("Transfer-Encoding", [])
+                    or not re.fullmatch(r"[0-9]{1,10}", lengths[0])):
+                raise ValueError("请求内容长度无效。")
+            length = int(lengths[0])
+            if length > MAX_REQUEST_BODY:
+                self._send(413, {"error": {"message": "请求内容超过 64 KiB。"}})
+                return
+            if length < 1:
                 raise ValueError("请求内容长度无效。")
             # Consume the bounded request before rejecting it. Closing a socket
             # with an unread body can reset the connection on Windows, hiding
             # the intended JSON error response from the browser.
             raw_body = self.rfile.read(length)
-            if path.startswith("/api/login") or path.startswith("/api/web-login"):
-                origin = self.headers.get("Origin")
-                # A plain web page cannot pass as the extension: browsers do
-                # not let a page choose its own origin.
-                from_extension = path == "/api/web-login/import" and (origin or "").startswith(EXTENSION_ORIGIN)
-                if origin and not from_extension and (urlparse(origin).scheme != "http" or
-                                                       urlparse(origin).netloc != self.headers.get("Host")):
-                    self._send(403, {"error": {"message": "请从本机应用页面操作登录。"}})
-                    return
-                if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
-                    raise ValueError("登录请求必须使用 JSON。")
+            if len(raw_body) != length:
+                raise ValueError("请求内容不完整。")
+            if not self._authorize(path):
+                return
+            types = self.headers.get_all("Content-Type", [])
+            if len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/json":
+                raise ValueError("API 请求必须使用 application/json。")
             body = json.loads(raw_body.decode("utf-8"))
             if path == "/api/web-login":
                 if not isinstance(body, dict) or not str(body.get("url") or "").strip():
@@ -897,28 +972,38 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(body, dict) or not str(body.get("query") or "").strip():
                 raise ValueError("请输入搜索提示词或链接")
-            platforms = body.get("platforms") or []
-            if "other" in platforms and body.get("download"):
-                # Login state is saved in real time; the site-login window is
-                # no longer needed once the user starts the collection.
-                self.web_logins.close(str(body.get("query") or ""), only_if_saved=True)
             _expand_post_budget(body)
             task = self.tasks.create()
-            worker = threading.Thread(
-                target=_run_search_task,
-                args=(task["task_id"], body, self.runner, self.tasks),
-                daemon=True,
-            )
-            worker.start()
+            try:
+                platforms = body.get("platforms") or []
+                if "other" in platforms and body.get("download"):
+                    # Login state is saved in real time; the site-login window is
+                    # no longer needed once the user starts the collection.
+                    self.web_logins.close(str(body.get("query") or ""), only_if_saved=True)
+                worker = threading.Thread(
+                    target=_run_search_task,
+                    args=(task["task_id"], body, self.runner, self.tasks),
+                    daemon=True,
+                )
+                worker.start()
+            except Exception as exc:
+                # A failed worker launch must not occupy an active-task slot.
+                self.tasks.finish(task["task_id"], {"error": {"message": str(exc)}}, failed=True)
+                raise
             self._send(202, task)
+        except TaskLimitError as exc:
+            self._send(429, {"error": {"code": "too_many_tasks", "message": str(exc)}})
         except Exception as exc:
             self._send(400, {"error": {"code": "request_error", "message": str(exc)}})
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(); parser.add_argument("--host", default="127.0.0.1"); parser.add_argument("--port", type=int, default=8765); parser.add_argument("--no-browser", action="store_true"); args = parser.parse_args()
-    browser_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
-    url = f"http://{browser_host}:{args.port}/"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost"))
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    url = f"http://{args.host}:{args.port}/"
     try:
         server = LocalHTTPServer((args.host, args.port), Handler)
     except OSError as exc:

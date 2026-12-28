@@ -29,3 +29,19 @@ function permissionOrigins(site) {
     [site.hostname, registrableDomain(site.hostname)].map(host => `${scheme}://${host}/*`))
     .filter((origin, index, all) => all.indexOf(origin) === index);
 }
+
+// Session data must only be sent to the local collector, never to a website.
+// Normalize localhost to the literal loopback address covered by the manifest.
+function collectorUrl(value) {
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(url.hostname)
+        || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+      return null;
+    }
+    url.hostname = "127.0.0.1";
+    return url;
+  } catch {
+    return null;
+  }
+}
