@@ -387,7 +387,9 @@ def test_search_http_returns_task_immediately_and_exposes_running_progress():
                     "media_type": "images", "image_limit": 3,
                     "per_post_limit": 3, "max_posts": 1, "download": True,
                 }).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json; charset=utf-8",
+                         "Origin": f"http://127.0.0.1:{server.server_port}",
+                         "Sec-Fetch-Site": "same-origin"},
                 method="POST",
             )
             with urlopen(request, timeout=3) as response:
@@ -412,6 +414,92 @@ def test_search_http_returns_task_immediately_and_exposes_running_progress():
     assert task["result"]["task_report"]["status"] == "partial"
     assert task["result"]["task_report"]["requested"]["images"] == 3
     assert any("实际可用数量比目标少 3 张图片" in log["message"] for log in task["result"]["task_report"]["logs"])
+
+
+@pytest.mark.parametrize(("headers", "expected"), [
+    ({"Origin": "https://untrusted.test", "Content-Type": "text/plain"}, 403),
+    ({"Origin": "https://untrusted.test", "Content-Type": "application/json"}, 403),
+    ({"Origin": "null"}, 403),
+    ({"Origin": "http://127.0.0.1:1"}, 403),
+    ({"Host": "untrusted.test"}, 403),
+    ({"Host": "127.0.0.1:1"}, 403),
+    ({"Host": "untrusted.test", "Origin": "http://untrusted.test"}, 403),
+    ({"Sec-Fetch-Site": "cross-site"}, 403),
+    ({"Sec-Fetch-Site": "same-site"}, 403),
+    ({"Origin": "chrome-extension://abcdefghijklmnopabcdefghijklmnop"}, 403),
+    ({"Sec-Fetch-Site": "cross-site", "X-Collector-Extension": "1"}, 403),
+    ({"Content-Type": "text/plain"}, 400),
+    ({"Content-Type": "application/json-invalid"}, 400),
+])
+def test_untrusted_or_non_json_search_never_creates_task(monkeypatch, headers, expected):
+    class NoTasks:
+        def create(self):
+            pytest.fail("Rejected HTTP request reached task creation")
+
+    monkeypatch.setattr(_MODULE.Handler, "tasks", NoTasks())
+    with running_server(_MODULE.Handler) as server:
+        request = Request(f"http://127.0.0.1:{server.server_port}/api/search",
+                          data=json.dumps({"query": "offline fixture"}).encode(),
+                          headers={"Content-Type": "application/json", **headers}, method="POST")
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=3)
+        assert error.value.code == expected
+        assert error.value.headers.get("Access-Control-Allow-Origin") is None
+
+
+def test_api_gets_reject_cross_site_and_rebound_hosts(monkeypatch):
+    class NoRunner:
+        def call(self, awaitable, timeout=None):
+            awaitable.close()
+            pytest.fail("Rejected HTTP request reached preview fetch")
+
+    monkeypatch.setattr(_MODULE.Handler, "runner", NoRunner(), raising=False)
+    with running_server(_MODULE.Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}"
+        for path, headers in [
+            ("/api/health", {"Host": f"untrusted.test:{server.server_port}"}),
+            ("/api/health", {"Origin": "https://untrusted.test"}),
+            ("/api/image?url=https%3A%2F%2Ffixture.invalid%2Fa.png", {"Sec-Fetch-Site": "cross-site"}),
+            ("/api/extension", {"Origin": "https://untrusted.test", "X-Collector-Extension": "1"}),
+        ]:
+            with pytest.raises(HTTPError) as error:
+                urlopen(Request(url + path, headers=headers), timeout=3)
+            assert error.value.code == 403
+
+        # Local clients can use localhost or 127.0.0.1 at the actual port.
+        with urlopen(Request(url + "/api/health",
+                             headers={"Host": f"localhost:{server.server_port}",
+                                      "Origin": f"http://localhost:{server.server_port}"}), timeout=3) as response:
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert json.loads(response.read())["app"] == _MODULE.APP_ID
+
+
+def test_oversized_post_and_active_task_capacity(monkeypatch):
+    registry = _MODULE.TaskRegistry()
+    active = [registry.create() for _ in range(_MODULE.MAX_ACTIVE_TASKS)]
+    monkeypatch.setattr(_MODULE.Handler, "tasks", registry)
+    with running_server(_MODULE.Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/api/search"
+        for raw, expected in [
+            (json.dumps({"query": "x" * _MODULE.MAX_REQUEST_BODY}).encode(), 413),
+            (json.dumps({"query": "offline fixture"}).encode(), 429),
+        ]:
+            request = Request(url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
+            with pytest.raises(HTTPError) as error:
+                urlopen(request, timeout=3)
+            assert error.value.code == expected
+    # Releasing a slot must allow the next local job.
+    registry.finish(active[0]["task_id"], {})
+    assert registry.create()["state"] == "queued"
+
+
+def test_desktop_cannot_bind_public_interfaces(monkeypatch):
+    monkeypatch.setattr(_MODULE.sys, "argv", ["app_server.py", "--host", "0.0.0.0"])
+    monkeypatch.setattr(_MODULE, "_Loop", lambda: pytest.fail("Started public listener"))
+    with pytest.raises(SystemExit) as error:
+        _MODULE.main()
+    assert error.value.code == 2
 
 
 def test_search_task_failure_is_visible_through_progress_endpoint():
@@ -509,8 +597,8 @@ def test_extension_delivers_the_site_session_while_the_browser_stays_open(monkey
     with running_server(_MODULE.Handler) as server:
         base = f"http://127.0.0.1:{server.server_port}"
 
-        def post(path, data, origin=None, content_type="application/json"):
-            headers = {"Content-Type": content_type}
+        def post(path, data, origin=None, content_type="application/json", extra_headers=None):
+            headers = {"Content-Type": content_type, **(extra_headers or {})}
             if origin:
                 headers["Origin"] = origin
             request = Request(base + path, data=json.dumps(data).encode(), headers=headers, method="POST")
@@ -541,6 +629,12 @@ def test_extension_delivers_the_site_session_while_the_browser_stays_open(monkey
         assert post("/api/web-login/import", {"url": url, "cookies": cookies}, "https://untrusted.test")[0] == 403
         assert post("/api/web-login/import", {"url": url, "cookies": cookies}, extension_origin, "text/plain")[0] == 400
         assert post("/api/web-login/import", {"url": "not-a-url", "cookies": cookies}, extension_origin)[1]["state"] == "invalid"
+        # Chromium extension requests may omit Origin but use the bundled marker.
+        _, marker_import = post("/api/web-login/import", {"url": "not-a-url", "cookies": cookies},
+                                extra_headers={"Sec-Fetch-Site": "cross-site", "X-Collector-Extension": "1"})
+        assert marker_import["state"] == "invalid"
+        assert post("/api/web-login/import", {"url": url, "cookies": cookies}, "https://untrusted.test",
+                    extra_headers={"X-Collector-Extension": "1"})[0] == 403
         status, delivered = post("/api/web-login/import", {"url": url, "cookies": cookies}, extension_origin)
         assert status == 200 and delivered["state"] == "saved" and delivered["count"] == 1
         saved = json.loads((tmp_path / ".cache" / "web-sessions" / "www.site.test.json").read_text(encoding="utf-8"))
