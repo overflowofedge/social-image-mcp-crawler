@@ -7,6 +7,13 @@ from urllib.parse import parse_qs, urlparse
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+")
+# A link wherever it sits in the pasted text. "复制链接" in the phone apps
+# copies a sentence with the link between words ("7.11 复制打开抖音，看看…
+# https://v.douyin.com/xxxx/ 4@5.com :3pm"); the words around it end at
+# whitespace or at any non-ASCII character, and a sentence's own closing
+# punctuation is not part of the link.
+_LINK_IN_TEXT = re.compile(r"""https?://[^\s\x00-\x1f\x7f-\uffff"'<>\\]+""")
+_LINK_TAIL = ".,;:!?"
 _PLATFORM_PREFIX = re.compile(r"^(douyin|抖音|xhs|小红书|xiaohongshu|weibo|微博|bilibili|bili|b站|x|twitter|instagram|ins)(-user|-name|-nickname|昵称|博主)?[:：]([\w.\-\u4e00-\u9fff]+)$", re.I)
 _URL_ID_PATTERNS = {
     "douyin": re.compile(r"/video/(\d+)|/note/(\w+)", re.I),
@@ -96,7 +103,8 @@ def _tokens(text: str) -> list[str]:
 def parse_intent(query: str) -> Intent:
     raw = query.strip()
     normalized = _norm(raw)
-    url = raw if re.match(r"https?://", raw, re.I) else None
+    link = _LINK_IN_TEXT.search(raw)
+    url = link.group(0).rstrip(_LINK_TAIL) if link else None
     identifier = None
     identifier_platform = None
     identifier_scope = None

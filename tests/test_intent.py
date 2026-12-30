@@ -91,7 +91,27 @@ def test_douyin_share_user_profile_url_is_creator_target():
     assert intent.identifier == "MS4wLjABAAAAabc"
 
 
-def test_interior_intent_builds_closeup_and_outdoor_distractors():
+def test_share_text_copied_from_the_phone_app_is_the_link_inside_it():
+    """The phone app's "复制链接" copies a sentence with the link between
+    words. The link is what the user pasted for; read as a keyword query the
+    sentence finds nothing."""
+    text = "7.11 复制打开抖音，看看【公子姓張的作品】如果你说爱我 那你的品味是顶尖的 https://v.douyin.com/iYnbNBQd/ 4@5.com :3pm"
+    intent = parse_intent(text)
+    assert intent.identifier_platform == "douyin"
+    assert intent.url == "https://v.douyin.com/iYnbNBQd/"
+    leading = parse_intent("https://v.douyin.com/iYnbNBQd/ 4@5.com :3pm 复制此链接，打开Dou音搜索，直接观看视频！")
+    assert leading.identifier_platform == "douyin" and leading.url == "https://v.douyin.com/iYnbNBQd/"
+    work = parse_intent("看看这个作品 https://www.douyin.com/video/7716440149055407615?previous_page=app_code_link，很好看")
+    assert work.identifier_platform == "douyin" and work.identifier_scope == "post"
+    assert work.identifier == "7716440149055407615"
+    assert work.url == "https://www.douyin.com/video/7716440149055407615?previous_page=app_code_link"
+    assert parse_intent("抖音:https://www.douyin.com/video/7716440149055407615").identifier == "7716440149055407615"
+
+
+def test_plain_words_are_not_mistaken_for_a_link():
+    for query in ("黑丝 御姐 coser", "放学小野猪", "http 和 https 是什么", "看看这个作品，很好看"):
+        intent = parse_intent(query)
+        assert intent.url is None and intent.identifier is None, query
     positive, negative = visual_contrast_prompts(parse_intent("咖啡店室内"))
 
     assert any("interior" in prompt.lower() for prompt in positive)
