@@ -314,7 +314,8 @@ def _error_guidance(message: str, platform: str) -> tuple[str, str]:
     )):
         return (
             "抖音短链接没有被正确识别为主页或作品链接。",
-            "请重试该链接；若平台已更新短链格式，可粘贴完整的 https://www.douyin.com/user/... 主页链接。",
+            "请重试该链接；若平台已更新短链格式，可粘贴完整的作品链接（https://www.douyin.com/video/...）"
+            "或主页链接（https://www.douyin.com/user/...）。",
         )
     if platform == "other":
         if any(marker in lowered for marker in (
