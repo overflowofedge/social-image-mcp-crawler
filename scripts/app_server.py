@@ -31,6 +31,7 @@ from social_image_mcp.progress import progress_context
 from social_image_mcp.server import search_images, service
 from scripts.account_login import LoginManager
 from scripts.web_login import EXTENSION_HEADER, WebLoginManager, web_session_path
+from scripts.work_picker import WorkPicker
 
 HTML = (ROOT / "scripts" / "app.html").read_text(encoding="utf-8")
 APP_ID = "social-image-mcp-desktop"
@@ -812,6 +813,7 @@ class Handler(BaseHTTPRequestHandler):
     tasks: TaskRegistry = TASKS
     logins = LoginManager(ROOT, on_success=_login_session_updated)
     web_logins = WebLoginManager(ROOT)
+    picker = WorkPicker()
 
     def log_message(self, *_args) -> None:
         return
@@ -919,10 +921,18 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "not found"})
 
+    def _picked(self, coroutine, timeout: float, what: str) -> dict:
+        """Run a picture choice on the service loop; a timeout must still say something."""
+        try:
+            return self.runner.call(coroutine, timeout=timeout)
+        except Exception as exc:
+            raise ValueError(str(exc) or f"{what}超时，请重试。") from None
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path not in {"/api/search", "/api/login", "/api/login/cancel", "/api/web-login",
-                        "/api/web-login/sync", "/api/web-login/import"}:
+                        "/api/web-login/sync", "/api/web-login/import",
+                        "/api/work/images", "/api/work/select"}:
             self._send(404, {"error": "not found"}); return
         try:
             lengths = self.headers.get_all("Content-Length", [])
@@ -962,6 +972,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("同步浏览器登录状态需要站点网址。")
                 self._send(200, self.web_logins.import_browser_cookies(
                     str(body["url"]).strip(), body.get("cookies")))
+                return
+            if path in {"/api/work/images", "/api/work/select"}:
+                if not isinstance(body, dict):
+                    raise ValueError("请求格式无效。")
+                if path == "/api/work/images":
+                    # Every picture of one collected work, with the files it already has.
+                    self._send(200, self._picked(self.picker.images(body), 120, "读取这个作品的图片"))
+                else:
+                    self._send(200, self._picked(self.picker.select(body), 600, "保存图片选择"))
                 return
             if path.startswith("/api/login"):
                 if not isinstance(body, dict) or not isinstance(body.get("force", False), bool):

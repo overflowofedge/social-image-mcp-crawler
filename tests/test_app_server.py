@@ -667,3 +667,54 @@ def test_expand_post_budget_links_media_target_to_post_scope():
     body = {"media_type": "all", "image_limit": 1000, "video_limit": 1000,
             "per_post_limit": 1, "max_posts": 20}
     assert expand(body) == 500
+
+
+def test_page_can_list_a_works_pictures_and_send_back_its_choice(monkeypatch):
+    """"选择图片" reads every picture of a collected work and then sends back
+    what to keep; both only from the page, with a request that makes sense."""
+    calls = []
+
+    class Picker:
+        async def images(self, body):
+            calls.append(("images", body))
+            return {"ok": True, "items": [{"media_index": 1, "saved": None}]}
+
+        async def select(self, body):
+            calls.append(("select", body))
+            if body.get("keep") == [99]:
+                raise ValueError("选择里有不属于这个作品的图片，请重新打开后重试。")
+            return {"ok": True, "removed": 0, "added": 1}
+
+    class Runner:
+        @staticmethod
+        def call(awaitable, timeout=None):
+            return asyncio.run(awaitable)
+
+    monkeypatch.setattr(_MODULE.Handler, "picker", Picker())
+    monkeypatch.setattr(_MODULE.Handler, "runner", Runner(), raising=False)
+    work = {"post_id": "7716440149055407615", "folder": r"C:\downloads\douyin\公子姓張"}
+    with running_server(_MODULE.Handler) as server:
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        def post(path, data, origin=None):
+            headers = {"Content-Type": "application/json"}
+            if origin:
+                headers["Origin"] = origin
+            request = Request(base + path, data=json.dumps(data).encode(), headers=headers, method="POST")
+            try:
+                with urlopen(request, timeout=5) as response:
+                    return response.status, json.loads(response.read())
+            except HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        status, listed = post("/api/work/images", work)
+        assert status == 200 and listed["items"] == [{"media_index": 1, "saved": None}]
+        status, chosen = post("/api/work/select", dict(work, keep=[1]))
+        assert status == 200 and chosen["added"] == 1
+        status, refused = post("/api/work/select", dict(work, keep=[99]))
+        assert status == 400 and "不属于这个作品" in refused["error"]["message"]
+        # Another page cannot use it, and the request has to be an object.
+        assert post("/api/work/select", dict(work, keep=[1]), "https://untrusted.test")[0] == 403
+        assert post("/api/work/select", [1, 2])[0] == 400
+    assert [name for name, _ in calls] == ["images", "select", "select"]
+    assert calls[1][1]["keep"] == [1]
