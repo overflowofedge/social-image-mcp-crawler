@@ -221,32 +221,35 @@ async function pollLogins() {
 }
 pollLogins();
 
+function appendLog(entry) {
+  const labels = {info: "信息", success: "成功", warning: "提醒", error: "错误"};
+  const level = labels[entry.level] ? entry.level : "info";
+  const row = document.createElement("div");
+  row.className = `log-line log-${level}`;
+  const badge = document.createElement("span");
+  badge.className = "log-level";
+  badge.textContent = labels[level];
+  const content = document.createElement("div");
+  const message = document.createElement("div");
+  message.textContent = entry.message || "";
+  content.appendChild(message);
+  if (entry.action) {
+    const action = document.createElement("div");
+    action.className = "log-action";
+    action.textContent = `处理建议：${entry.action}`;
+    content.appendChild(action);
+  }
+  row.append(badge, content);
+  status.appendChild(row);
+  status.scrollTop = status.scrollHeight;
+}
+
 function renderLogEntries(entries) {
   status.innerHTML = "";
-  const labels = {info: "信息", success: "成功", warning: "提醒", error: "错误"};
   const safeEntries = Array.isArray(entries) && entries.length ? entries : [
     {level: "error", message: "任务没有返回可读取的运行日志。", action: "重试一次；仍然失败时请重启桌面版。"}
   ];
-  safeEntries.forEach(entry => {
-    const level = labels[entry.level] ? entry.level : "info";
-    const row = document.createElement("div");
-    row.className = `log-line log-${level}`;
-    const badge = document.createElement("span");
-    badge.className = "log-level";
-    badge.textContent = labels[level];
-    const content = document.createElement("div");
-    const message = document.createElement("div");
-    message.textContent = entry.message || "";
-    content.appendChild(message);
-    if (entry.action) {
-      const action = document.createElement("div");
-      action.className = "log-action";
-      action.textContent = `处理建议：${entry.action}`;
-      content.appendChild(action);
-    }
-    row.append(badge, content);
-    status.appendChild(row);
-  });
+  safeEntries.forEach(appendLog);
 }
 
 function renderTaskReport(report, fallbackData = {}) {
@@ -352,6 +355,31 @@ function syncMediaLimits() {
   updateDownloadSummary();
 }
 
+// The collection that has just finished: where its files went is what the
+// picture choice works on.
+let lastResult = null;
+let lastPlatform = null;
+
+function folderOfRecord(record) {
+  const parts = String((record && record.path) || "").split(/[\\/]+/);
+  if (parts.length < 3) return null;
+  return ["images", "videos"].includes(parts[parts.length - 2])
+    ? parts.slice(0, -2).join("\\")
+    : parts.slice(0, -1).join("\\");
+}
+
+function pickerFolder(work) {
+  const saved = record => record.path && ["downloaded", "existing"].includes(record.status);
+  const downloads = (lastResult && lastResult.downloads) || [];
+  const mine = downloads.find(record => saved(record) && String(record.post_id || "") === String(work.work_id));
+  if (mine) return folderOfRecord(mine);
+  // A work with nothing saved this time still belongs to the folder its
+  // account's other files went to.
+  const creator = String((work.items && work.items[0] && work.items[0].creator_id) || "");
+  const sibling = creator && downloads.find(record => saved(record) && String(record.creator_id || "") === creator);
+  return sibling ? folderOfRecord(sibling) : null;
+}
+
 function renderWorks(works) {
   worksBox.innerHTML = "";
   if (!Array.isArray(works) || works.length === 0) {
@@ -373,9 +401,148 @@ function renderWorks(works) {
     meta.className = "work-meta";
     const kind = labels[work.media_type] || "作品";
     meta.textContent = `${kind} · ${work.media_count || 0} 个媒体`;
+    // A photo post often holds more pictures than were saved; Douyin is the
+    // one platform whose single work can be read back picture by picture.
+    const folder = lastPlatform === "douyin" && work.media_type !== "video"
+      && /^\d{10,}$/.test(String(work.work_id)) && pickerFolder(work);
+    if (folder) {
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "pick";
+      pick.textContent = "选择图片";
+      pick.title = "查看这个作品的全部图片，选择保留哪些";
+      pick.addEventListener("click", () => openPicker(row, work, folder));
+      meta.prepend(pick);
+    }
     row.append(title, meta);
     worksBox.appendChild(row);
   });
+}
+
+async function postJson(path, body) {
+  const response = await fetch(path, {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)
+  });
+  let data = null;
+  try { data = await response.json(); } catch (_error) { data = null; }
+  if (!response.ok || !data || data.ok === false) {
+    const rawError = data && data.error;
+    throw new Error((rawError && rawError.message) || rawError || `请求失败（HTTP ${response.status}）`);
+  }
+  return data;
+}
+
+async function openPicker(row, work, folder) {
+  const open = worksBox.querySelector(".picker");
+  if (open) open.remove();
+  const panel = document.createElement("div");
+  panel.className = "picker";
+  const loading = document.createElement("p");
+  loading.className = "hint";
+  loading.textContent = "正在读取这个作品的全部图片…";
+  panel.appendChild(loading);
+  row.after(panel);
+  let data;
+  try {
+    data = await postJson("/api/work/images", {post_id: work.work_id, folder});
+  } catch (error) {
+    loading.textContent = `读取失败：${error.message || error}`;
+    return;
+  }
+  renderPicker(panel, work, folder, data.items, "");
+}
+
+function renderPicker(panel, work, folder, items, message) {
+  panel.innerHTML = "";
+  const note = document.createElement("p");
+  note.className = "hint";
+  const savedCount = items.filter(item => item.saved).length;
+  note.textContent = `这个作品共 ${items.length} 张图片，已保存 ${savedCount} 张。勾选的是要保留的：`
+    + "取消勾选的文件会移到回收站，新勾选的会补下载到同一文件夹。";
+  const grid = document.createElement("div");
+  grid.className = "picker-grid";
+  const keep = new Map(items.map(item => [item.media_index, Boolean(item.saved)]));
+  items.forEach(item => {
+    const cell = document.createElement("label");
+    cell.className = "picker-item" + (item.saved ? "" : " off");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = Boolean(item.saved);
+    const image = document.createElement("img");
+    image.loading = "lazy";
+    image.alt = `第 ${item.media_index} 张`;
+    const previewQuery = new URLSearchParams({url: item.image_url});
+    if (item.permalink) previewQuery.set("referer", item.permalink);
+    image.src = `/api/image?${previewQuery.toString()}`;
+    const caption = document.createElement("span");
+    caption.textContent = `第 ${item.media_index} 张 · ${item.saved ? "已保存" : "未下载"}`;
+    cell.append(box, image, caption);
+    cell.addEventListener("change", () => {
+      keep.set(item.media_index, box.checked);
+      cell.classList.toggle("off", !box.checked);
+      refreshSave();
+    });
+    grid.appendChild(cell);
+  });
+  const actions = document.createElement("div");
+  actions.className = "picker-actions";
+  const save = document.createElement("button");
+  save.type = "button";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "secondary";
+  cancel.textContent = "取消";
+  cancel.addEventListener("click", () => panel.remove());
+  const statusLine = document.createElement("span");
+  statusLine.className = "picker-status";
+  statusLine.textContent = message;
+  const changes = () => ({
+    remove: items.filter(item => item.saved && !keep.get(item.media_index)).length,
+    add: items.filter(item => !item.saved && keep.get(item.media_index)).length,
+  });
+  function refreshSave() {
+    const {remove, add} = changes();
+    save.textContent = remove || add
+      ? `保存我的选择（移到回收站 ${remove} 张，补下载 ${add} 张）`
+      : "保存我的选择";
+    save.disabled = !(remove || add);
+  }
+  save.addEventListener("click", async () => {
+    const boxes = [...grid.querySelectorAll("input")];
+    save.disabled = true;
+    cancel.disabled = true;
+    boxes.forEach(input => { input.disabled = true; });
+    statusLine.textContent = "正在处理…";
+    try {
+      const result = await postJson("/api/work/select", {
+        post_id: work.work_id, folder,
+        keep: [...keep].filter(([, on]) => on).map(([index]) => index)
+      });
+      syncDownloads(result);
+      const text = `已按你的选择调整《${work.title || work.work_id}》：移到回收站 ${result.removed} 张，补下载 ${result.added} 张`
+        + (result.failed ? `，${result.failed} 张没能下载（${(result.errors || [])[0] || "原因未知"}），可再保存一次重试` : "") + "。";
+      appendLog({level: result.failed ? "warning" : "success", message: text});
+      renderPicker(panel, work, folder, result.items, text);
+    } catch (error) {
+      statusLine.textContent = `保存失败：${error.message || error}`;
+      save.disabled = false;
+      cancel.disabled = false;
+      boxes.forEach(input => { input.disabled = false; });
+    }
+  });
+  actions.append(save, cancel, statusLine);
+  panel.append(note, grid, actions);
+  refreshSave();
+}
+
+function syncDownloads(result) {
+  // The finished collection's file list is what the page works from: keep it true.
+  if (!lastResult) return;
+  const others = (lastResult.downloads || []).filter(record => String(record.post_id || "") !== String(result.post_id));
+  lastResult.downloads = others.concat(result.items.filter(item => item.saved).map(item => ({
+    post_id: result.post_id, media_index: item.media_index, path: item.saved, status: "downloaded",
+  })));
 }
 
 function renderItems(items) {
@@ -483,6 +650,8 @@ form.addEventListener("submit", async event => {
       data = await waitForTask(data.task_id);
     }
     renderTaskReport(data.task_report, data);
+    lastResult = data;
+    lastPlatform = platform;
     renderWorks(data.works);
     renderItems(data.items);
   } catch (error) {
